@@ -5,8 +5,12 @@ package hwmon
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -442,6 +446,67 @@ func Test_getFileContents(t *testing.T) {
 				t.Errorf("getFileContents() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// Concurrent readers must each get the contents of their own file. The buffer
+// pool must never hand the same buffer to two callers at once.
+func Test_getFileContents_concurrent(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	const workers = 16
+	want := make([]string, workers)
+	files := make([]string, workers)
+	for i := range workers {
+		want[i] = strings.Repeat(string(rune('a'+i)), 64+i)
+		files[i] = filepath.Join(dir, fmt.Sprintf("f%d", i))
+		require.NoError(t, os.WriteFile(files[i], []byte(want[i]+"\n"), 0o600))
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan string, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 2000 {
+				got, err := getFileContents(files[i])
+				if err != nil {
+					errs <- err.Error()
+					return
+				}
+				if got != want[i] {
+					errs <- fmt.Sprintf("worker %d read %q, want %q", i, got, want[i])
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for e := range errs {
+		t.Error(e)
+	}
+}
+
+// Sensor.Name and Sensor.ID return their strings.Builder to the pool they took
+// it from. Putting it in the bytes.Buffer pool makes a later getFileContents
+// fail with "unable to allocate buffer".
+func Test_getFileContents_afterNameAndID(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "temp1_input")
+	require.NoError(t, os.WriteFile(file, []byte("42000\n"), 0o600))
+
+	sensor := &Sensor{Chip: &Chip{chipID: "0", chipName: "coretemp"}, id: "temp1"}
+
+	for range 100 {
+		_ = sensor.Name()
+		_ = sensor.ID()
+
+		got, err := getFileContents(file)
+		require.NoError(t, err)
+		require.Equal(t, "42000", got)
 	}
 }
 
