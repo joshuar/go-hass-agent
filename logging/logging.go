@@ -167,7 +167,7 @@ func openLogFile(logFile string) (*os.File, error) {
 	}
 
 	// Open the log file.
-	logFileHandle, err := os.Create(logFile) // #nosec:G304
+	logFileHandle, err := os.OpenFile(logFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600) // #nosec:G304
 	if err != nil {
 		return nil, fmt.Errorf("unable to open log file: %w", err)
 	}
