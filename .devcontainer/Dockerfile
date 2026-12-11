@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: 	AGPL-3.0-or-later
 
 # https://hub.docker.com/r/golangci/golangci-lint
-FROM docker.io/golangci/golangci-lint:v2.15.0-alpine@sha256:fb5d87d8e469f583363e2547f04e0b0d87f534dfa4617634730b0bd06e53aac5 AS golangci-lint
+FROM docker.io/golangci/golangci-lint:v2.16.0-alpine@sha256:a09071b334c18229e4cd033f359a5e8810e515f0ad6b4ee3698b26f0a246c194 AS golangci-lint
 # https://hub.docker.com/_/golang
-FROM docker.io/golang:1.27.4-alpine3.24@sha256:ea30e25680a5470bac02b08bb0e0a735fb75bd0ab7d431b9b95ee0abef362586
+FROM docker.io/golang:1.27.5-alpine3.25@sha256:8880bf9b77fb0f31eaf36b526f5a11eeaa808318e3d54468af6ec8771f2229fb
 
 COPY --from=golangci-lint /usr/bin/golangci-lint /usr/local/bin/golangci-lint-v2
 
 # https://github.com/JanDeDobbeleer/oh-my-posh/releases
-ARG OMP_VERSION=v33.4.1
+ARG OMP_VERSION=v33.4.2
 # Used for selecting package binaries for install.
 ARG TARGETARCH
 # Used for installing additional packages.
