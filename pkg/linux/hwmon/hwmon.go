@@ -279,7 +279,7 @@ func (s *Sensor) Name() string {
 	name := *bufPtr
 	defer func() {
 		bufPtr.Reset()
-		fileBufPool.Put(bufPtr)
+		stringsBuilderPool.Put(bufPtr)
 	}()
 
 	if s.deviceModel != "" {
@@ -321,7 +321,7 @@ func (s *Sensor) ID() string {
 	id := *bufPtr
 	defer func() {
 		bufPtr.Reset()
-		fileBufPool.Put(bufPtr)
+		stringsBuilderPool.Put(bufPtr)
 	}()
 
 	id.WriteString(s.chipID)
@@ -541,20 +541,17 @@ func getFileContents(file string) (string, error) {
 	if !ok {
 		return "", errors.New("unable to allocate buffer")
 	}
-	data := *bufPtr
 	defer func() {
 		bufPtr.Reset()
 		fileBufPool.Put(bufPtr)
 	}()
 
-	defer fileBufPool.Put(bufPtr)
-
-	_, err = data.ReadFrom(handle)
+	_, err = bufPtr.ReadFrom(handle)
 	if err != nil {
 		return "", fmt.Errorf("could not read contents of file: %w", err)
 	}
 
-	return string(bytes.TrimSpace(data.Bytes())), nil
+	return string(bytes.TrimSpace(bufPtr.Bytes())), nil
 }
 
 var fileBufPool = sync.Pool{
