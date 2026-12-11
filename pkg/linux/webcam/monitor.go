@@ -390,7 +390,7 @@ func (m *Monitor) watchDevices(ctx context.Context, devices []string, devDir str
 
 // GetVideoDevices returns the set of /dev/video* paths on the system.
 func GetVideoDevices() ([]string, error) {
-	matches, err := filepath.Glob(DeviceWatchPath + "/*")
+	matches, err := filepath.Glob(DeviceWatchPath + "/video*")
 	if err != nil {
 		return nil, fmt.Errorf("get video device matches: %w", err)
 	}
