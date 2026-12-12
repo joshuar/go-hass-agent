@@ -1,5 +1,16 @@
 # Changelog
 
+## [14.19.1](https://github.com/joshuar/go-hass-agent/compare/v14.19.0...v14.19.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **linux/hwmon:** 🐛 return pooled buffers to the pool they came from ([f42d5ef](https://github.com/joshuar/go-hass-agent/commit/f42d5ef2ac356cc7085395082f178a313da749bc))
+* **linux/hwmon:** 🐛 return pooled buffers to the pool they came from ([86d6bd4](https://github.com/joshuar/go-hass-agent/commit/86d6bd435ce947193ad4ba298ec31967b480611d))
+* **linux/webcam:** 🔧 fix flapping webcam in use sensor ([f4778bc](https://github.com/joshuar/go-hass-agent/commit/f4778bc06b4b25d3536f00d2d659dfa95c4f5b4a))
+* **logging:** restrict permissions on new log files ([32bc5c4](https://github.com/joshuar/go-hass-agent/commit/32bc5c4cb53fb6b5cec42f0d143872d4b22d5342))
+* **logging:** restrict permissions on new log files ([911b556](https://github.com/joshuar/go-hass-agent/commit/911b556a184d0b7883d522d3f68cc882aec08d4c))
+
 ## [14.19.0](https://github.com/joshuar/go-hass-agent/compare/v14.18.0...v14.19.0) (2026-11-08)
 
 
