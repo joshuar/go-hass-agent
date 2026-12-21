@@ -23,6 +23,10 @@ const (
 	pingInterval = time.Minute
 	connDeadline = 2 * pingInterval
 
+	// registerRetryInterval is how long to wait before asking again for the
+	// push notification channel while Home Assistant is starting.
+	registerRetryInterval = 10 * time.Second
+
 	closeNormal = 1000
 
 	hassConfigPrefix = "hass"
@@ -92,7 +96,7 @@ func (c *Websocket) newAuthMsg() *webSocketRequest {
 func (c *Websocket) newRegistrationMsg() *webSocketRequest {
 	return &webSocketRequest{
 		Type:           "mobile_app/push_notification_channel",
-		ID:             atomic.LoadUint64(&c.nextID),
+		ID:             atomic.AddUint64(&c.nextID, 1),
 		WebHookID:      c.webhookID,
 		SupportConfirm: false,
 	}
@@ -101,7 +105,8 @@ func (c *Websocket) newRegistrationMsg() *webSocketRequest {
 func (c *Websocket) newPingMsg() *webSocketRequest {
 	return &webSocketRequest{
 		Type: "ping",
-		ID:   atomic.LoadUint64(&c.nextID),
+		// An ID of its own: a registration can be waiting for its response.
+		ID: atomic.AddUint64(&c.nextID, 1),
 	}
 }
 
@@ -151,9 +156,16 @@ func (c *Websocket) OnMessage(socket *gws.Conn, message *gws.Message) {
 			c.logger.Error("Received error on websocket.",
 				slog.Any("error", response.Error))
 
-			if response.Error.Code == "id_reuse" {
+			switch response.Error.Code {
+			case "id_reuse":
 				c.logger.Warn("Detected message ID reuse, attempting manual increment.")
 				atomic.AddUint64(&c.nextID, 1)
+			case "unknown_command":
+				// Home Assistant accepts connections before it has loaded the
+				// mobile_app integration, which provides this command.
+				c.logger.Warn("Push notifications are not available yet, will try again.",
+					slog.Duration("after", registerRetryInterval))
+				time.AfterFunc(registerRetryInterval, func() { c.register(socket) })
 			}
 		}
 	case "auth_required":
@@ -180,6 +192,14 @@ func (c *Websocket) OnMessage(socket *gws.Conn, message *gws.Message) {
 		if err != nil {
 			c.logger.Error("Unable to send websocket message.", slog.Any("error", err))
 		}
+	}
+}
+
+// register asks again for the push notification channel. If the connection has
+// been closed, the next one registers by itself.
+func (c *Websocket) register(socket *gws.Conn) {
+	if err := c.newRegistrationMsg().send(socket); err != nil {
+		c.logger.Debug("Unable to register for push notifications.", slog.Any("error", err))
 	}
 }
 
