@@ -27,7 +27,8 @@ func newLocationRequest(location *models.Location) (*api.RequestData, error) {
 	}
 
 	req := &api.RequestData{
-		Type: api.UpdateLocation,
+		Type:    api.UpdateLocation,
+		Payload: &api.RequestData_Payload{},
 	}
 
 	// Add the sensor registration into the request.
