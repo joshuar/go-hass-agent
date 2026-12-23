@@ -374,3 +374,34 @@ func TestEntityHandler_DropsFailedUpdateForUnbufferedSensor(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, 1, requests)
 }
+
+// TestEntityHandler_SendsLocation verifies that a location entity is sent to
+// Home Assistant as a location update.
+func TestEntityHandler_SendsLocation(t *testing.T) {
+	requests := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		requests <- string(body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	client := newTestClient()
+	client.config.APIURL = srv.URL
+
+	entity, err := models.NewLocation(t.Context(),
+		models.WithGPSCoords(1.5, 2.5),
+		models.WithGPSAccuracy(25),
+	)
+	require.NoError(t, err)
+
+	client.processEntity(t.Context(), *entity)
+
+	select {
+	case body := <-requests:
+		assert.JSONEq(t, `{"type":"update_location","data":{"gps":[1.5,2.5],"gps_accuracy":25}}`, body)
+	default:
+		t.Fatal("no location update was sent")
+	}
+}
