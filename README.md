@@ -97,6 +97,7 @@
   - [🔧 Alternative System Mount Points](#-alternative-system-mount-points)
   - [🔧 Web server configuration Options](#-web-server-configuration-options)
   - [🤖 Home Assistant Integration](#-home-assistant-integration)
+    - [Notifications](#notifications)
   - [🗒️ Preferences](#️-preferences)
   - [🐚 Script Sensors](#-script-sensors)
     - [Requirements](#requirements)
@@ -871,6 +872,25 @@ sensors/entities you can use in any automations, scripts, dashboards and other
 parts of Home Assistant.
 
 [![Open your Home Assistant instance to the mobile_app integration.](https://my.home-assistant.io/badges/integration.svg)](https://my.home-assistant.io/redirect/integration/?domain=mobile_app)
+
+#### Notifications
+
+Use the `notify.mobile_app_<device_name>` action to show a notification on the
+device running Go Hass Agent.
+
+On Linux, a notification can play a sound if your desktop supports it. Set
+`sound` to the name of a sound in your desktop's sound theme (see the
+[Sound Naming Specification](https://specifications.freedesktop.org/sound-naming-spec/latest/)
+for common names). Without it, no sound is requested:
+
+```yaml
+action: notify.mobile_app_<device_name>
+data:
+  title: Laundry
+  message: The washing machine is done.
+  data:
+    sound: message-new-instant
+```
 
 [⬆️ Back to Top](#-table-of-contents)
 

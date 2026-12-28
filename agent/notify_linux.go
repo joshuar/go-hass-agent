@@ -77,6 +77,10 @@ func newDesktopNotification(notification *api.WebsocketNotification, vendor stri
 		}
 	}
 
+	if sound := notification.GetSound(); sound != "" {
+		request.AddHint(notify.HintSoundWithName(sound))
+	}
+
 	return request, nil
 }
 

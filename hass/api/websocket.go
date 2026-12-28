@@ -289,3 +289,18 @@ func (n *WebsocketNotification) GetTitle() string {
 func (n *WebsocketNotification) GetMessage() string {
 	return n.Message
 }
+
+// GetSound returns the name of the sound requested in the data of the notification, if any.
+func (n *WebsocketNotification) GetSound() string {
+	data, ok := n.Data.(map[string]any)
+	if !ok {
+		return ""
+	}
+
+	sound, ok := data["sound"].(string)
+	if !ok {
+		return ""
+	}
+
+	return sound
+}

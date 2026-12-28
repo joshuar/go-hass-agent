@@ -81,4 +81,20 @@ func Test_newDesktopNotification(t *testing.T) {
 		assert.Equal(t, "Laundry", got.Summary)
 		assert.NotContains(t, got.Hints, "desktop-entry")
 	})
+
+	t.Run("with sound", func(t *testing.T) {
+		installDesktopFiles(t)
+
+		got, err := newDesktopNotification(&api.WebsocketNotification{Data: map[string]any{"sound": "bell"}}, "GNOME")
+		require.NoError(t, err)
+		assert.Equal(t, dbus.MakeVariant("bell"), got.Hints["sound-name"])
+	})
+
+	t.Run("without sound", func(t *testing.T) {
+		installDesktopFiles(t)
+
+		got, err := newDesktopNotification(notification, "KDE")
+		require.NoError(t, err)
+		assert.NotContains(t, got.Hints, "sound-name")
+	})
 }
