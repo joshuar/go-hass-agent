@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 
 	"github.com/godbus/dbus/v5"
@@ -147,16 +148,31 @@ func (w *locationWorker) newLocation(ctx context.Context, locationPath string) (
 	accuracy, err := w.getLocationProperty(locationPath, "Accuracy")
 	warnings = errors.Join(warnings, err)
 
-	entity, err := models.NewLocation(ctx,
-		models.WithGPSCoords(float32(latitude), float32(longitude)),
-		models.WithGPSAccuracy(int(accuracy)),
-		models.WithSpeed(int(speed)),
-		models.WithAltitude(int(altitude)),
-	)
+	entity, err := models.NewLocation(ctx, locationOptions(latitude, longitude, accuracy, speed, altitude)...)
 	if err != nil {
 		return models.Entity{}, fmt.Errorf("new location: %w", err)
 	}
 	return *entity, warnings
+}
+
+// locationOptions converts GeoClue values into location options. GeoClue uses
+// sentinel values for an unknown speed (-1) and altitude (the minimum double),
+// which are left out of the location.
+func locationOptions(latitude, longitude, accuracy, speed, altitude float64) []models.LocationOption {
+	options := []models.LocationOption{
+		models.WithGPSCoords(float32(latitude), float32(longitude)),
+		models.WithGPSAccuracy(int(accuracy)),
+	}
+
+	if speed >= 0 {
+		options = append(options, models.WithSpeed(int(speed)))
+	}
+
+	if altitude != -math.MaxFloat64 {
+		options = append(options, models.WithAltitude(int(altitude)))
+	}
+
+	return options
 }
 
 func (w *locationWorker) createClient() (string, error) {

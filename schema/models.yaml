@@ -123,7 +123,7 @@ components:
           minItems: 2
           maxItems: 2
           x-oapi-codegen-extra-tags:
-            validate: 'required,number'
+            validate: 'required,len=2'
         gps_accuracy:
           description: >
             defines GPS accuracy in meters. Must be greater than 0.

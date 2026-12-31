@@ -70,7 +70,7 @@ type Location struct {
 	Course int `json:"course,omitempty,omitzero"`
 
 	// Gps is the current location as latitude and longitude.
-	Gps []float32 `json:"gps" validate:"required,number"`
+	Gps []float32 `json:"gps" validate:"required,len=2"`
 
 	// GpsAccuracy defines GPS accuracy in meters. Must be greater than 0.
 	GpsAccuracy  int    `json:"gps_accuracy" validate:"required,number,gte=0"`
