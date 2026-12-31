@@ -31,12 +31,8 @@ const (
 	defaultCommandTimeout = 30 * time.Second
 )
 
-var (
-	// ErrExecuteScript represents an error that occurred when running a script.
-	ErrExecuteScript = errors.New("could not execute script")
-	// ErrParseCmd represents an error that occurred trying to parse a script command-line.
-	ErrParseCmd = errors.New("could not parse script command")
-)
+// ErrExecuteScript represents an error that occurred when running a script.
+var ErrExecuteScript = errors.New("could not execute script")
 
 // Verify Script satisfies the quartz job interface.
 var _ quartz.Job = (*Script)(nil)
@@ -133,16 +129,10 @@ func (s *Script) Description() string {
 // parse extracts the script schedule and sensor output from the script output.
 // It will return a non-nil error if there was a problem parsing the script output.
 func (s *Script) parse(ctx context.Context) (*scriptOutput, error) {
-	cmdElems := strings.Split(s.path, " ")
-
-	if len(cmdElems) == 0 {
-		return nil, ErrParseCmd
-	}
-
 	cmdCtx, cancelFunc := context.WithTimeout(ctx, defaultCommandTimeout)
 	defer cancelFunc()
 
-	out, err := exec.CommandContext(cmdCtx, cmdElems[0], cmdElems[1:]...).Output() // #nosec: G204
+	out, err := exec.CommandContext(cmdCtx, s.path).Output() // #nosec: G204
 	if err != nil {
 		return nil, fmt.Errorf("could not execute script: %w", err)
 	}
