@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"sync"
 
-	"github.com/gen2brain/beeep"
 	slogctx "github.com/veqryn/slog-context"
 
 	"github.com/joshuar/go-hass-agent/agent/workers"
@@ -179,7 +178,6 @@ func (a *Agent) Run(ctx context.Context) error {
 			})
 			// Run notification worker.
 			wg.Go(func() {
-				beeep.AppName = config.AppName
 				websocket, err := api.NewWebsocket(ctx)
 				if err != nil {
 					slogctx.FromCtx(ctx).Warn("Unable to listen for notifications.",
@@ -205,8 +203,7 @@ func (a *Agent) Run(ctx context.Context) error {
 						}()
 						// Display any notifications received.
 						for notification := range notifyCh {
-							err := beeep.Notify(notification.Title, notification.Message, icon)
-							if err != nil {
+							if err := displayNotification(&notification); err != nil {
 								slogctx.FromCtx(ctx).Warn("Unable to send notification.",
 									slog.Any("error", err))
 							}

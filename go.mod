@@ -8,6 +8,7 @@ require (
 	github.com/anatol/smart.go v0.0.0-20261201170436-8da543c15c33
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/eclipse/paho.golang v0.24.0
+	github.com/esiqveland/notify v0.13.3
 	github.com/fatih/color v1.19.0
 	github.com/gen2brain/beeep v0.12.0
 	github.com/go-chi/chi/v5 v5.5.0
@@ -92,7 +93,6 @@ require (
 	github.com/dprotaso/go-yit v0.0.0-20220510233725-9ba8df137936 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/emirpasic/gods v1.18.1 // indirect
-	github.com/esiqveland/notify v0.13.3 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/fxamacker/cbor/v2 v2.9.0 // indirect
 	github.com/gabriel-vasile/mimetype v1.4.16 // indirect
