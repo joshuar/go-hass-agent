@@ -11,8 +11,9 @@ on:
   # https://github.com/ossf/scorecard/blob/main/docs/checks.md#maintained
   schedule:
     - cron: '30 15 * * 1'
-  push:
-    branches: [ "main" ]
+  # NOTE: no push trigger. Scorecard evaluates repository configuration
+  # (branch protection, tokens, etc.), which does not change between runs,
+  # so running it on every merge only burns CI minutes.
 
 # Declare default permissions as read only.
 permissions: read-all
@@ -21,6 +22,7 @@ jobs:
   analysis:
     name: Scorecard analysis
     runs-on: ubuntu-22.04
+    timeout-minutes: 15
     permissions:
       # Needed to upload the results to code-scanning dashboard.
       security-events: write

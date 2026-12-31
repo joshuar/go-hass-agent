@@ -22,6 +22,7 @@ jobs:
   check_release:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
@@ -50,6 +51,10 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # workflow_run: build the exact commit the test run verified, not
+          # whatever tip main has moved to by the time this runs.
+          # workflow_dispatch: github.sha (default branch tip).
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -84,6 +89,7 @@ jobs:
       id-token: write
 
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
 
     strategy:
       fail-fast: false          # Let other platforms finish even if one fails
@@ -104,7 +110,7 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
           disable-sudo: false
           allowed-endpoints: >
             api.github.com:443
@@ -134,6 +140,10 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # workflow_run: build the exact commit the test run verified, not
+          # whatever tip main has moved to by the time this runs.
+          # workflow_dispatch: github.sha (default branch tip).
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -231,6 +241,8 @@ jobs:
       id-token: write
 
     runs-on: macos-15
+    # macOS minutes are billed at ~10x Linux; keep the ceiling tight.
+    timeout-minutes: 60
 
     strategy:
       fail-fast: false          # Let other platforms finish even if one fails
@@ -243,7 +255,7 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
           allowed-endpoints: >
             api.github.com:443
             github.com:443
@@ -265,6 +277,10 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # workflow_run: build the exact commit the test run verified, not
+          # whatever tip main has moved to by the time this runs.
+          # workflow_dispatch: github.sha (default branch tip).
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -334,6 +350,8 @@ jobs:
       contents: write
       packages: write
     runs-on: ubuntu-24.04
+    # Generous: arm builds run under QEMU emulation.
+    timeout-minutes: 90
 
     strategy:
       fail-fast: false          # Let other platforms finish even if one fails
@@ -349,7 +367,7 @@ jobs:
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           disable-sudo: true
-          egress-policy: audit
+          egress-policy: block
           allowed-endpoints: >
             api.github.com:443
             auth.docker.io:443
@@ -366,6 +384,10 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # workflow_run: build the exact commit the test run verified, not
+          # whatever tip main has moved to by the time this runs.
+          # workflow_dispatch: github.sha (default branch tip).
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -427,6 +449,7 @@ jobs:
   merge:
     name: Merge manifests & Sign
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: github.event_name != 'pull_request'
     needs: [check_release, build_container]
 
@@ -511,6 +534,11 @@ jobs:
             "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.check_release.outputs.app_version }}" \
             --format '{{json .Manifest.Digest}}' | tr -d '"')
 
+          if [ -z "${MANIFEST_DIGEST}" ]; then
+            echo "::error::failed to resolve manifest digest; cannot sign"
+            exit 1
+          fi
+
           echo "manifest_digest=${MANIFEST_DIGEST}" >> "$GITHUB_OUTPUT"
           echo "Manifest digest: ${MANIFEST_DIGEST}"
 
@@ -518,9 +546,21 @@ jobs:
         env:
           DIGEST: ${{ steps.merge.outputs.manifest_digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
+        shell: bash
         run: |
-          echo "${TAGS}" | while IFS= read -r tag; do
-            [ -z "$tag" ] && continue
+          set -euo pipefail
+          # Use mapfile + a for loop rather than a piped while, so a failing
+          # cosign sign actually fails the step (a pipeline's subshell would
+          # otherwise swallow the exit status).
+          mapfile -t TAG_LINES <<< "${TAGS}"
+          if [ -z "${DIGEST}" ]; then
+            echo "::error::manifest digest is empty; cannot sign"
+            exit 1
+          fi
+          for tag in "${TAG_LINES[@]}"; do
+            if [ -z "${tag}" ]; then
+              continue
+            fi
             IMAGE_REF="${tag}@${DIGEST}"
             echo "Signing: ${IMAGE_REF}"
             cosign sign --yes "${IMAGE_REF}"

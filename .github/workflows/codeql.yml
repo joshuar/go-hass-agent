@@ -18,6 +18,7 @@ jobs:
   codeql:
     name: Run CodeQL
     runs-on: "ubuntu-22.04"
+    timeout-minutes: 30
     permissions:
       security-events: write
       packages: read
@@ -32,7 +33,7 @@ jobs:
       - name: Harden Runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
           allowed-endpoints: >
             github.com:443
             azure.archive.ubuntu.com:80
@@ -64,14 +65,10 @@ jobs:
           go-version-file: "go.mod"
           cache: true
 
-      - name: Set up npm
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-
-      - name: Build frontend files
-        run: |
-          npm clean-install
-          npm run build:js
-          npm run build:css
+      # No frontend build here: the language matrix is Go-only, and
+      # `go:embed all:web/content` still resolves against the committed
+      # assets in web/content (generated js/css are gitignored and not
+      # required for the build to succeed).
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
