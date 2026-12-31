@@ -13,7 +13,10 @@ permissions:
 
 concurrency:
   group: "build-${{ github.ref }}"
-  cancel-in-progress: true
+  # Do not cancel in-progress runs: this pipeline creates releases and
+  # uploads release artifacts, and cancelling mid-flight can leave a
+  # half-created release behind.
+  cancel-in-progress: false
 
 jobs:
   check_release:
@@ -178,7 +181,9 @@ jobs:
       - name: Create packages
         run: |
           for format in rpm deb archlinux; do
-            go run github.com/goreleaser/nfpm/v2/cmd/nfpm@latest package --packager ${format} --config .nfpm.yaml --target dist
+            # nfpm is pinned via the `tool` directive in go.mod (dependabot
+            # keeps it current); do not use @latest here for reproducible builds.
+            go tool nfpm package --packager ${format} --config .nfpm.yaml --target dist
           done
         env:
           APPVERSION: ${{ needs.check_release.outputs.app_version }}
@@ -498,9 +503,12 @@ jobs:
           # Create the manifest list and push it
           eval docker buildx imagetools create ${TAG_FLAGS} ${SOURCES}
 
-          # Retrieve the digest of the newly created manifest list for signing
+          # Retrieve the digest of the newly created manifest list for signing.
+          # Note: steps.meta.outputs.version is only set for semver tag events,
+          # which never happen under workflow_run, so inspect the raw tag that
+          # metadata-action always generates from app_version instead.
           MANIFEST_DIGEST=$(docker buildx imagetools inspect \
-            "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}" \
+            "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.check_release.outputs.app_version }}" \
             --format '{{json .Manifest.Digest}}' | tr -d '"')
 
           echo "manifest_digest=${MANIFEST_DIGEST}" >> "$GITHUB_OUTPUT"
