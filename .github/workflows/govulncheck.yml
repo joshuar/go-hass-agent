@@ -13,7 +13,7 @@ permissions:
 jobs:
   check-for-vulnerabilities:
     name: Run govulncheck
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       security-events: write
@@ -46,5 +46,7 @@ jobs:
           category: govulncheck
 
       - name: Print code scanning results URL
+        env:
+          REPO: ${{ github.repository }}
         run: |
-          echo "Results: https://github.com/${{ github.repository }}/security/code-scanning?query=is%3Aopen+branch%3Amain+tool%3Agovulncheck"
+          echo "Results: https://github.com/${REPO}/security/code-scanning?query=is%3Aopen+branch%3Amain+tool%3Agovulncheck"

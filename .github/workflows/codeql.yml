@@ -11,13 +11,10 @@ on:
 permissions:
   contents: read
 
-env:
-  TARGETPLATFORM: linux/amd64
-
 jobs:
   codeql:
     name: Run CodeQL
-    runs-on: "ubuntu-22.04"
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
       security-events: write

@@ -60,9 +60,11 @@ jobs:
 
       - name: Set app version
         id: set_version
+        env:
+          TAG_NAME: ${{ steps.release_please.outputs.tag_name }}
         run: |
-          if [ -n "${{ steps.release_please.outputs.tag_name }}" ]; then
-            RAW_VERSION="${{ steps.release_please.outputs.tag_name }}"
+          if [ -n "${TAG_NAME}" ]; then
+            RAW_VERSION="${TAG_NAME}"
           else
             RAW_VERSION="$(git describe --tags --always --long --dirty)"
           fi
@@ -148,14 +150,17 @@ jobs:
           persist-credentials: false
 
       - name: Set up environment
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          if [ -n "${{matrix.goarm}}" ]; then
-            echo NFPM_ARCH=${{matrix.goarch}}v${{matrix.goarm}} >> $GITHUB_ENV
+          if [ -n "${GOARM}" ]; then
+            echo NFPM_ARCH=${GOARCH}v${GOARM} >> $GITHUB_ENV
           else
-            echo NFPM_ARCH=${{matrix.goarch}} >> $GITHUB_ENV
+            echo NFPM_ARCH=${GOARCH} >> $GITHUB_ENV
           fi
-          platform=${{ matrix.platform }}
-          echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
+          echo "PLATFORM_PAIR=${PLATFORM//\//-}" >> $GITHUB_ENV
 
       - name: Set up go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -176,11 +181,12 @@ jobs:
 
       - name: Build binary
         run: |
-          go build -ldflags="-w -s -X github.com/joshuar/go-hass-agent/config.AppVersion=${{ needs.check_release.outputs.app_version }}" -o dist/go-hass-agent
+          go build -ldflags="-w -s -X github.com/joshuar/go-hass-agent/config.AppVersion=${APPVERSION}" -o dist/go-hass-agent
         env:
           CGO_ENABLED: 0
-          GOARCH: ${{matrix.goarch}}
-          GOARM: ${{matrix.goarm}}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          APPVERSION: ${{ needs.check_release.outputs.app_version }}
 
       - name: Install upx
         run: sudo apt install -y upx
@@ -223,14 +229,16 @@ jobs:
             dist/*.rpm
             dist/*.deb
             dist/*.zst
+          retention-days: 14
 
       - name: Upload release artifacts
         id: upload_release
         if: ${{ needs.check_release.outputs.release_created }}
-        run: |
-          gh release upload ${{ needs.check_release.outputs.release_tag }} dist/*.{rpm,deb,zst,sig}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.check_release.outputs.release_tag }}
+        run: |
+          gh release upload "${RELEASE_TAG}" dist/*.{rpm,deb,zst,sig}
 
   build_macos:
     name: Build macOS binary (${{ matrix.goarch }})
@@ -304,16 +312,19 @@ jobs:
       - name: Build binary
         run: |
           mkdir -p dist
-          go build -ldflags="-w -s -X github.com/joshuar/go-hass-agent/config.AppVersion=${{ needs.check_release.outputs.app_version }}" -o dist/go-hass-agent
+          go build -ldflags="-w -s -X github.com/joshuar/go-hass-agent/config.AppVersion=${APPVERSION}" -o dist/go-hass-agent
         env:
           CGO_ENABLED: 1
           GOOS: darwin
           GOARCH: ${{ matrix.goarch }}
+          APPVERSION: ${{ needs.check_release.outputs.app_version }}
 
       - name: Archive binary
         id: archive
+        env:
+          GOARCH: ${{ matrix.goarch }}
         run: |
-          ARCHIVE=dist/go-hass-agent_darwin_${{ matrix.goarch }}.tar.gz
+          ARCHIVE=dist/go-hass-agent_darwin_${GOARCH}.tar.gz
           tar -C dist -czf "${ARCHIVE}" go-hass-agent
           rm dist/go-hass-agent
           echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
@@ -324,8 +335,10 @@ jobs:
 
       - name: Sign artifact with cosign
         id: cosign_sign
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.archive }}
         run: |
-          cosign --verbose=true sign-blob --yes --bundle="${{ steps.archive.outputs.archive }}.sig" "${{ steps.archive.outputs.archive }}"
+          cosign --verbose=true sign-blob --yes --bundle="${ARCHIVE}.sig" "${ARCHIVE}"
 
       - name: Upload build artifacts
         id: upload_artifacts
@@ -334,14 +347,16 @@ jobs:
         with:
           name: build-darwin-${{ matrix.goarch }}-${{ needs.check_release.outputs.app_version }}.zip
           path: dist/*.tar.gz
+          retention-days: 14
 
       - name: Upload release artifacts
         id: upload_release
         if: ${{ needs.check_release.outputs.release_created }}
-        run: |
-          gh release upload ${{ needs.check_release.outputs.release_tag }} dist/*.{tar.gz,sig}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.check_release.outputs.release_tag }}
+        run: |
+          gh release upload "${RELEASE_TAG}" dist/*.{tar.gz,sig}
 
   build_container:
     name: Build container (${{ matrix.platform }})
@@ -424,21 +439,22 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             APPVERSION=${{ needs.check_release.outputs.app_version }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
 
       - name: Export digest to artifact
-        if: github.event_name != 'pull_request'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
           # Sanitise platform name to use as a filename  (e.g. linux_amd64)
-          SAFE_PLATFORM=$(echo "${{ matrix.platform }}" | tr '/' '_')
-          echo "${{ steps.build.outputs.digest }}" > /tmp/digests/${SAFE_PLATFORM}
-          echo "Saved digest ${{ steps.build.outputs.digest }} for ${{ matrix.platform }}"
+          SAFE_PLATFORM=$(echo "${PLATFORM}" | tr '/' '_')
+          echo "${DIGEST}" > /tmp/digests/${SAFE_PLATFORM}
+          echo "Saved digest ${DIGEST} for ${PLATFORM}"
 
       - name: Upload digest artifact
-        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ strategy.job-index }}
@@ -448,9 +464,8 @@ jobs:
 
   merge:
     name: Merge manifests & Sign
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    if: github.event_name != 'pull_request'
     needs: [check_release, build_container]
 
     permissions:
@@ -504,19 +519,23 @@ jobs:
 
       - name: Create and push multi-arch manifest list
         id: merge
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          APPVERSION: ${{ needs.check_release.outputs.app_version }}
         run: |
           # Collect every digest file and build the source list
+          # (REGISTRY and IMAGE_NAME are job-level env, available as shell vars)
           SOURCES=""
           for f in /tmp/digests/*; do
             [ -f "$f" ] || continue
             DIGEST=$(cat "$f")
-            SOURCES="${SOURCES} ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${DIGEST}"
+            SOURCES="${SOURCES} ${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
           done
 
           echo "Sources:${SOURCES}"
 
           # Build --tag flags from metadata-action output
-          TAG_FLAGS=$(echo "${{ steps.meta.outputs.tags }}" \
+          TAG_FLAGS=$(echo "${TAGS}" \
             | tr '\n' '\0' \
             | xargs -0 -I{} echo "--tag {}" \
             | tr '\n' ' ')
@@ -531,7 +550,7 @@ jobs:
           # which never happen under workflow_run, so inspect the raw tag that
           # metadata-action always generates from app_version instead.
           MANIFEST_DIGEST=$(docker buildx imagetools inspect \
-            "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.check_release.outputs.app_version }}" \
+            "${REGISTRY}/${IMAGE_NAME}:${APPVERSION}" \
             --format '{{json .Manifest.Digest}}' | tr -d '"')
 
           if [ -z "${MANIFEST_DIGEST}" ]; then
