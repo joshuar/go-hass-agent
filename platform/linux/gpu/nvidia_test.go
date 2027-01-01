@@ -4,8 +4,10 @@
 package gpu
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -57,6 +59,31 @@ func Test_parseNvidiaSMI_errors(t *testing.T) {
 	gpus, err := parseNvidiaSMI(strings.NewReader(""))
 	require.NoError(t, err)
 	assert.Empty(t, gpus)
+}
+
+func FuzzParseNvidiaSMI(f *testing.F) {
+	// Seeds model the query formats reported by nvidia-smi.
+	f.Add([]byte("0, GPU-00000000-0000-0000-0000-000000000000, NVIDIA GeForce RTX 3060, 19.26, 47, 0, 15, 12288, 31, 210\n"))
+	f.Add([]byte("0, GPU-0, Card, 19.26, 47, 0, 15, 12288, [N/A], 210\n"))
+	f.Add([]byte("0, GPU-0, Card, 10\n"))
+	f.Add([]byte("x, GPU-0, Card, 1, 2, 3, 4, 5, 6, 7\n"))
+	f.Add([]byte(""))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		gpus, err := parseNvidiaSMI(bytes.NewReader(data))
+		if err != nil {
+			// Malformed output is expected to be rejected with an error.
+			return
+		}
+
+		for _, gpu := range gpus {
+			for key, value := range gpu.stats {
+				// Non-finite values cannot be marshalled into sensor state.
+				assert.Falsef(t, math.IsNaN(value), "GPU %d: metric %q is NaN", gpu.index, key)
+				assert.Falsef(t, math.IsInf(value, 0), "GPU %d: metric %q is infinite", gpu.index, key)
+			}
+		}
+	})
 }
 
 func Test_newNvidiaSensors(t *testing.T) {

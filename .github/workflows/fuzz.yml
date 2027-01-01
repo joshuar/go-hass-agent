@@ -1,0 +1,92 @@
+name: 🔥 Perform fuzz testing
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "37 4 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "fuzz-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: 🔥 Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    # Nightly runs get longer fuzzing sessions; the timeout covers the
+    # longest of those plus setup.
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false          # Let other targets finish even if one fails
+      matrix:
+        include:
+          - target: FuzzGobRegistryLoad
+            package: ./hass/registry
+          - target: FuzzParseNvidiaSMI
+            package: ./platform/linux/gpu
+          - target: FuzzParseOSRelease
+            package: ./pkg/linux/whichdistro
+          - target: FuzzTOMLConfig
+            package: ./config
+          - target: FuzzWebsocketResponse
+            package: ./hass/api
+
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            golang.org:443
+            hosted-compute-watchdog-prod-eus-01.githubapp.com:443
+            hosted-compute-watchdog-prod-eus-02.githubapp.com:443
+            hosted-compute-watchdog-prod-iad-02.githubapp.com:443
+            objects.githubusercontent.com:443
+            proxy.golang.org:443
+            raw.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            storage.googleapis.com:443
+            sum.golang.org:443
+
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        id: setup_go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+          cache: true
+
+      - name: Run fuzzer
+        # The seed corpus in each Fuzz target also runs as a regular unit
+        # test in the code testing workflow; here only the fuzzing engine
+        # itself is exercised.
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            fuzztime=600s
+          else
+            fuzztime=60s
+          fi
+          go test -run '^$' -fuzz "^${{ matrix.target }}$" -fuzztime="$fuzztime" "${{ matrix.package }}"
+
+      - name: Upload crashers
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crashers-${{ matrix.target }}
+          path: ${{ matrix.package }}/testdata/fuzz/
+          if-no-files-found: ignore
+          retention-days: 30

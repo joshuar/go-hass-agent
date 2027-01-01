@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,6 +130,65 @@ func Test_readOSRelease(t *testing.T) {
 		})
 		resetFiles()
 	}
+}
+
+func Test_parseOSRelease(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  OSRelease
+	}{
+		{
+			name:  "simple key value pairs",
+			input: "NAME=Fedora\nID=fedora\n",
+			want:  OSRelease{"NAME": "Fedora", "ID": "fedora"},
+		},
+		{
+			name:  "lines that do not have exactly two fields are ignored",
+			input: "NOEquals\n==twoequals\n=three=a=equals\n\nNAME=Fedora",
+			want:  OSRelease{"NAME": "Fedora"},
+		},
+		{
+			name:  "empty input",
+			input: "",
+			want:  OSRelease{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := parseOSRelease([]byte(tt.input))
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func FuzzParseOSRelease(f *testing.F) {
+	fedora, err := content.ReadFile("testdata/os-release-fedora")
+	require.NoError(f, err)
+	ubuntu, err := content.ReadFile("testdata/os-release-ubuntu")
+	require.NoError(f, err)
+	tumbleweed, err := content.ReadFile("testdata/os-release-opensuse-tumbleweed")
+	require.NoError(f, err)
+
+	f.Add(fedora)
+	f.Add(ubuntu)
+	f.Add(tumbleweed)
+	f.Add([]byte(""))
+	f.Add([]byte("NAME=\"Quoted Name\"\nBAD=\n=novalue\nNOEquals\n"))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		info := parseOSRelease(data)
+
+		// Retrieving every parsed key must never panic, whatever the raw
+		// contents were. Values that cannot be unquoted are reported as
+		// unavailable, which is fine.
+		for key := range info {
+			_, _ = info.GetValue(key)
+		}
+
+		// Parsing is deterministic.
+		assert.Equal(t, info, parseOSRelease(data))
+	})
 }
 
 func TestOSRelease_GetValue(t *testing.T) {

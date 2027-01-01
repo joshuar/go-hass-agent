@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -106,10 +107,15 @@ func parseNvidiaSMI(reader io.Reader) ([]nvidiaGPU, error) {
 		gpu := nvidiaGPU{index: index, uuid: record[1], name: record[2], stats: make(map[string]float64)}
 
 		for i, metric := range nvidiaMetrics {
-			// Values such as [N/A] or [Not Supported] do not parse and are left out.
-			if value, err := strconv.ParseFloat(strings.TrimSpace(record[nvidiaIdentityColumns+i]), 64); err == nil {
-				gpu.stats[metric.key] = value
+			// Values such as [N/A] or [Not Supported] do not parse and are left
+			// out, as are values that parse to NaN or infinite floats, which
+			// cannot be represented when the sensor state is marshalled.
+			value, err := strconv.ParseFloat(strings.TrimSpace(record[nvidiaIdentityColumns+i]), 64)
+			if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+				continue
 			}
+
+			gpu.stats[metric.key] = value
 		}
 
 		gpus = append(gpus, gpu)

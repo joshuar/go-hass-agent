@@ -4,6 +4,8 @@
 package registry
 
 import (
+	"bytes"
+	"encoding/gob"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -281,6 +283,34 @@ func Test_gobRegistry_SetRegistered(t *testing.T) {
 			}
 		})
 	}
+}
+
+func FuzzGobRegistryLoad(f *testing.F) {
+	// Seed with a valid registry so the fuzzer can mutate real gob data.
+	var buf bytes.Buffer
+	require.NoError(f, gob.NewEncoder(&buf).Encode(mockSensors))
+
+	f.Add(buf.Bytes())    // valid gob-encoded registry.
+	f.Add([]byte{})       // empty registry file.
+	f.Add([]byte("junk")) // garbage that is not gob at all.
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "sensorRegistry"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "sensorRegistry", registryFile), data, 0o600))
+
+		reg, err := Load(dir)
+		if err != nil {
+			// Unreadable or undecodable registries are reported as errors.
+			return
+		}
+
+		// Lookups must never panic, whatever the registry file contained.
+		for _, id := range []string{"disabledSensor", "registeredSensor", "nonexistent"} {
+			_ = reg.IsRegistered(id)
+			_ = reg.IsDisabled(id)
+		}
+	})
 }
 
 func TestLoad(t *testing.T) {

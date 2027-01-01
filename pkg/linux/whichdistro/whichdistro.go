@@ -33,12 +33,18 @@ type OSRelease map[string]string
 // locations. If the OS Release info cannot be read, an error will be returned
 // containing details of why.
 func GetOSRelease() (OSRelease, error) {
-	info := make(OSRelease)
-
 	file, err := readOSRelease()
 	if err != nil {
 		return nil, err
 	}
+
+	return parseOSRelease(file), nil
+}
+
+// parseOSRelease parses the raw contents of an os-release file into an
+// OSRelease map. Lines that do not contain exactly one "=" are ignored.
+func parseOSRelease(file []byte) OSRelease {
+	info := make(OSRelease)
 
 	lines := bytes.Split(file, []byte("\n"))
 
@@ -55,7 +61,7 @@ func GetOSRelease() (OSRelease, error) {
 		}
 	}
 
-	return info, nil
+	return info
 }
 
 func readOSRelease() ([]byte, error) {
