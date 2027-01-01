@@ -8,7 +8,7 @@ require (
 	github.com/anatol/smart.go v0.0.0-20261201170436-8da543c15c33
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/eclipse/paho.golang v0.24.0
-	github.com/esiqveland/notify v0.13.3
+	github.com/esiqveland/notify v0.14.0
 	github.com/fatih/color v1.19.0
 	github.com/gen2brain/beeep v0.12.0
 	github.com/go-chi/chi/v5 v5.5.0
