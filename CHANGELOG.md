@@ -1,5 +1,18 @@
 # Changelog
 
+## [14.21.0](https://github.com/joshuar/go-hass-agent/compare/v14.20.0...v14.21.0) (2027-01-01)
+
+
+### Features
+
+* **linux:** track the D-Bus session bus connection for the lifetime of the agent ([5af4103](https://github.com/joshuar/go-hass-agent/commit/5af41035fe494a025a95a218fb98db719bc1868e))
+
+
+### Bug Fixes
+
+* **linux:** :sparkles: track user D-Bus session for the lifetime of the agent ([61b4b78](https://github.com/joshuar/go-hass-agent/commit/61b4b78fd42ac01cbab964b00725a4b7c39e7264))
+* **linux:** remove init-time session gating from laptop, power and screen lock controls ([9ae5756](https://github.com/joshuar/go-hass-agent/commit/9ae57564792f5e248bce46e114e7f974afe9541e))
+
 ## [14.20.0](https://github.com/joshuar/go-hass-agent/compare/v14.19.1...v14.20.0) (2027-01-01)
 
 
