@@ -1,5 +1,25 @@
 # Changelog
 
+## [14.20.0](https://github.com/joshuar/go-hass-agent/compare/v14.19.1...v14.20.0) (2027-01-01)
+
+
+### Features
+
+* **notifications:** play a sound requested by Home Assistant ([0716f0a](https://github.com/joshuar/go-hass-agent/commit/0716f0a3e56d91ff63b7e53588567916f2622450))
+
+
+### Bug Fixes
+
+* **agent:** 🔧 websocket connection fixes ([c42282b](https://github.com/joshuar/go-hass-agent/commit/c42282ba87eb0c9e51b33130571f8a69fb122112))
+* **location:** send location updates to Home Assistant ([46b2ca0](https://github.com/joshuar/go-hass-agent/commit/46b2ca0c79a35a7e695d4f9a754c177a86f28ec1)), refs [#916](https://github.com/joshuar/go-hass-agent/issues/916)
+* **location:** send location updates to Home Assistant. ([7fd288b](https://github.com/joshuar/go-hass-agent/commit/7fd288b03a455be7f74da1029d5ab35b53d7ba2c))
+* **notifications:** identify the agent to KDE Plasma ([a9e51a1](https://github.com/joshuar/go-hass-agent/commit/a9e51a1986d45aa4ed47cb7ec44683504e28b4cd))
+* **notifications:** identify the agent to KDE Plasma ([1931d41](https://github.com/joshuar/go-hass-agent/commit/1931d410236cec59123cf758e9a97e08bd1538eb))
+* **notifications:** register again when Home Assistant is still starting ([86158fa](https://github.com/joshuar/go-hass-agent/commit/86158fa4f13673ff3e698136cf39cfac437ccec4))
+* **notifications:** register again when Home Assistant is still starting ([67d0094](https://github.com/joshuar/go-hass-agent/commit/67d0094ca2d93e77dede6cbf5fedd102fa2b24fa))
+* **scripts:** run scripts whose path contains spaces ([2ce0c44](https://github.com/joshuar/go-hass-agent/commit/2ce0c4467d742acd0fd323e2a32b5d9fac2d0c71))
+* **scripts:** run scripts whose path contains spaces ([d694a57](https://github.com/joshuar/go-hass-agent/commit/d694a57806b38347a86fb5b800b0e41762e6b9f0))
+
 ## [14.19.1](https://github.com/joshuar/go-hass-agent/compare/v14.19.0...v14.19.1) (2026-12-12)
 
 
