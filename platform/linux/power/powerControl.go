@@ -54,10 +54,10 @@ func NewPowerControl(ctx context.Context, device *mqtthass.Device) ([]*mqtthass.
 		return nil, fmt.Errorf("get system bus: %w", linux.ErrNoSystemBus)
 	}
 
-	_, ok = linux.CtxGetSessionPath(ctx)
-	if !ok {
-		return nil, fmt.Errorf("get session path: %w", linux.ErrNoSessionPath)
-	}
+	// Note: the power commands all target the systemd-logind Manager methods
+	// on the logind base object path, so no user session is required. The
+	// agent may start at boot before the user logs in; the controls work
+	// regardless.
 
 	commands := generatePowerCommands(ctx, bus, device.Name)
 	entities := make([]*mqtthass.ButtonEntity, 0, len(commands))

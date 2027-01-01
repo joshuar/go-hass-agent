@@ -13,7 +13,6 @@ import (
 	"log/slog"
 	"slices"
 
-	"github.com/godbus/dbus/v5"
 	"github.com/iancoleman/strcase"
 	slogctx "github.com/veqryn/slog-context"
 
@@ -40,10 +39,9 @@ const (
 type laptopWorker struct {
 	*models.WorkerMetadata
 
-	bus         *dbusx.Bus
-	sessionPath string
-	properties  map[string]*dbusx.Property[bool]
-	prefs       *workers.CommonWorkerPrefs
+	bus        *dbusx.Bus
+	properties map[string]*dbusx.Property[bool]
+	prefs      *workers.CommonWorkerPrefs
 }
 
 func NewLaptopWorker(ctx context.Context) (workers.EntityWorker, error) {
@@ -57,11 +55,10 @@ func NewLaptopWorker(ctx context.Context) (workers.EntityWorker, error) {
 	if !ok {
 		return worker, fmt.Errorf("get system bus: %w", linux.ErrNoSystemBus)
 	}
-	// If we can't get a session path, we can't run.
-	worker.sessionPath, ok = linux.CtxGetSessionPath(ctx)
-	if !ok {
-		return worker, fmt.Errorf("get session path: %w", linux.ErrNoSessionPath)
-	}
+	// The laptop sensors read properties from the systemd-logind Manager
+	// interface on the system bus, so no user session is required. The agent
+	// may start at boot before the user logs in; the sensors work regardless
+	// and update as the properties change.
 	worker.properties = make(map[string]*dbusx.Property[bool])
 	for _, name := range laptopPropList {
 		worker.properties[name] = dbusx.NewProperty[bool](worker.bus, loginBasePath, loginBaseInterface, name)
@@ -130,8 +127,11 @@ func newLaptopEvent(ctx context.Context, prop string, state bool) models.Entity 
 }
 
 func (w *laptopWorker) Start(ctx context.Context) (<-chan models.Entity, error) {
+	// The laptop properties (Docked, LidClosed, OnExternalPower) are Manager
+	// properties emitted on the logind base object path, so the watch targets
+	// that path rather than a user session path.
 	triggerCh, err := dbusx.NewWatch(
-		dbusx.MatchPath(w.sessionPath),
+		dbusx.MatchPath(loginBasePath),
 		dbusx.MatchInterface(managerInterface),
 		dbusx.MatchMembers("PropertiesChanged"),
 	).Start(ctx, w.bus)
@@ -143,6 +143,29 @@ func (w *laptopWorker) Start(ctx context.Context) (<-chan models.Entity, error) 
 	go func() {
 		defer close(sensorCh)
 
+		// emit sends a sensor update, giving up if the worker shuts down
+		// before the consumer reads it.
+		emit := func(s models.Entity) bool {
+			select {
+			case sensorCh <- s:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
+		// Send an initial update.
+		sensors, err := w.generateSensors(ctx)
+		if err != nil {
+			slogctx.FromCtx(ctx).Debug("Could not retrieve laptop properties from D-Bus.", slog.Any("error", err))
+		}
+
+		for _, s := range sensors {
+			if !emit(s) {
+				return
+			}
+		}
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -151,21 +174,23 @@ func (w *laptopWorker) Start(ctx context.Context) (<-chan models.Entity, error) 
 				if props, err := dbusx.ParsePropertiesChanged(event.Content); err != nil {
 					slogctx.FromCtx(ctx).Debug("Received unknown event from D-Bus.", slog.Any("error", err))
 				} else {
-					sendChangedProps(ctx, props.Changed, sensorCh)
+					for prop, value := range props.Changed {
+						if !slices.Contains(laptopPropList, prop) {
+							continue
+						}
+
+						state, err := dbusx.VariantToValue[bool](value)
+						if err != nil {
+							slogctx.FromCtx(ctx).Warn("Could not parse laptop D-Bus property.", slog.Any("error", err))
+							continue
+						}
+
+						if !emit(newLaptopEvent(ctx, prop, state)) {
+							return
+						}
+					}
 				}
 			}
-		}
-	}()
-
-	// Send an initial update.
-	go func() {
-		sensors, err := w.generateSensors(ctx)
-		if err != nil {
-			slogctx.FromCtx(ctx).Debug("Could not retrieve laptop properties from D-Bus.", slog.Any("error", err))
-		}
-
-		for _, s := range sensors {
-			sensorCh <- s
 		}
 	}()
 
@@ -191,16 +216,4 @@ func (w *laptopWorker) generateSensors(ctx context.Context) ([]models.Entity, er
 
 func (w *laptopWorker) IsDisabled() bool {
 	return w.prefs.IsDisabled()
-}
-
-func sendChangedProps(ctx context.Context, props map[string]dbus.Variant, sensorCh chan models.Entity) {
-	for prop, value := range props {
-		if slices.Contains(laptopPropList, prop) {
-			if state, err := dbusx.VariantToValue[bool](value); err != nil {
-				slogctx.FromCtx(ctx).Warn("Could not parse laptop D-Bus property.", slog.Any("error", err))
-			} else {
-				sensorCh <- newLaptopEvent(ctx, prop, state)
-			}
-		}
-	}
 }

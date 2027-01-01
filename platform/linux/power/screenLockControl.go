@@ -38,18 +38,39 @@ type screenControlCommand struct {
 	id     string     `validate:"required"`
 	icon   string     `validate:"required"`
 	intr   string     `validate:"required"`
-	path   string     `validate:"required"`
-	method string     `validate:"required"`
+	path   string
+	method string `validate:"required"`
 	args   string
+
+	// tracker, when set, marks the command as targeting the user's current
+	// graphical session. The session path is resolved when the command is
+	// executed, because the session may not be available when the controls
+	// are created (e.g. the agent starts at boot before login) and may come
+	// and go afterwards.
+	tracker *dbusx.SessionTracker
 }
 
 // execute represents the D-Bus method call to execute the screen control.
 func (c *screenControlCommand) execute(ctx context.Context) error {
+	path := c.path
+	if c.tracker != nil {
+		sessionPath, ok := c.tracker.Session()
+		if !ok {
+			return fmt.Errorf("no graphical session available for control %s", c.name)
+		}
+
+		path = sessionPath
+	}
+
+	if path == "" {
+		return fmt.Errorf("screen control command %s has no D-Bus path", c.name)
+	}
+
 	var err error
 	if c.args != "" {
-		err = dbusx.NewMethod(c.bus, c.intr, c.path, c.method).Call(ctx, c.args)
+		err = dbusx.NewMethod(c.bus, c.intr, path, c.method).Call(ctx, c.args)
 	} else {
-		err = dbusx.NewMethod(c.bus, c.intr, c.path, c.method).Call(ctx)
+		err = dbusx.NewMethod(c.bus, c.intr, path, c.method).Call(ctx)
 	}
 	if err != nil {
 		return fmt.Errorf("failed to issuse screen control commands %s: %w", c.name, err)
@@ -61,10 +82,13 @@ func (c *screenControlCommand) execute(ctx context.Context) error {
 // setupCommands will generate the appropriate screen control commands based on
 // the desktop environment. Some environments can use systemd-logind which
 // provides lock and unlock methods while others implement the older
-// xscreensaver lock method.
+// xscreensaver lock method. The logind commands resolve the user's session
+// path at execution time via the session tracker, so the controls can be
+// created even when no graphical session exists yet (e.g. the agent starts at
+// boot before login) and keep working as sessions come and go.
 func setupCommands(
-	_ context.Context,
-	sessionBus *dbusx.Bus,
+	ctx context.Context,
+	tracker *dbusx.SessionTracker,
 	systemBus *dbusx.Bus,
 	device *mqtthass.Device,
 ) ([]*screenControlCommand, error) {
@@ -72,13 +96,25 @@ func setupCommands(
 
 	desktop := os.Getenv("XDG_CURRENT_DESKTOP")
 
-	// Use dbus Introspection to check if systemd-logind is available
+	// Determine the user's current graphical session, if any.
+	var sessionPath string
+	if tracker != nil {
+		sessionPath, _ = tracker.Session()
+	} else {
+		sessionPath, _ = systemBus.GetSessionPath()
+	}
+
+	// Use dbus Introspection to check if systemd-logind is available.
 	useSystemdLogind := false
-	sessionPath, err := systemBus.GetSessionPath()
-	if err == nil {
+	if sessionPath != "" {
 		if _, err := dbusx.NewIntrospection(systemBus, loginBaseInterface, sessionPath); err == nil {
 			useSystemdLogind = true
 		}
+	} else if _, err := dbusx.NewIntrospection(systemBus, loginBaseInterface, loginBasePath); err == nil {
+		// No graphical session yet, but systemd-logind is running. Offer the
+		// logind controls anyway; they resolve the session path when executed
+		// and report an error if no session is available at that time.
+		useSystemdLogind = true
 	}
 
 	switch {
@@ -87,26 +123,30 @@ func setupCommands(
 		// system bus.
 		commands = append(commands,
 			&screenControlCommand{
-				name:   "Lock Session",
-				id:     device.Name + "_lock_session",
-				icon:   screenLockedIcon,
-				intr:   loginBaseInterface,
-				path:   sessionPath,
-				method: sessionInterface + ".Lock",
-				bus:    systemBus,
+				name:    "Lock Session",
+				id:      device.Name + "_lock_session",
+				icon:    screenLockedIcon,
+				intr:    loginBaseInterface,
+				method:  sessionInterface + ".Lock",
+				bus:     systemBus,
+				tracker: tracker,
 			},
 			&screenControlCommand{
-				name:   "Unlock Session",
-				id:     device.Name + "_unlock_session",
-				icon:   screenUnlockedIcon,
-				intr:   loginBaseInterface,
-				path:   sessionPath,
-				method: sessionInterface + ".Unlock",
-				bus:    systemBus,
+				name:    "Unlock Session",
+				id:      device.Name + "_unlock_session",
+				icon:    screenUnlockedIcon,
+				intr:    loginBaseInterface,
+				method:  sessionInterface + ".Unlock",
+				bus:     systemBus,
+				tracker: tracker,
 			},
 		)
 	case strings.Contains(desktop, "XFCE"):
 		// Xfce implements the screensaver methods on the session bus.
+		sessionBus, ok := linux.CtxGetSessionBus(ctx)
+		if !ok {
+			return nil, linux.ErrNoSessionBus
+		}
 		commands = append(commands,
 			&screenControlCommand{
 				name:   "Activate Screensaver",
@@ -116,9 +156,14 @@ func setupCommands(
 				path:   "/",
 				method: "org.xfce.ScreenSaver.Lock",
 				bus:    sessionBus,
-			})
+			},
+		)
 	case strings.Contains(desktop, "Cinnamon"):
 		// Cinnamon implements the screensaver methods on the session bus.
+		sessionBus, ok := linux.CtxGetSessionBus(ctx)
+		if !ok {
+			return nil, linux.ErrNoSessionBus
+		}
 		commands = append(commands,
 			&screenControlCommand{
 				name:   "Activate Screensaver",
@@ -129,7 +174,8 @@ func setupCommands(
 				method: "org.cinnamon.ScreenSaver.Lock",
 				bus:    sessionBus,
 				args:   "Locked by " + config.AppName,
-			})
+			},
+		)
 	default:
 		return nil, linux.ErrUnsupportedDesktop
 	}
@@ -154,22 +200,23 @@ func NewScreenLockControl(ctx context.Context, device *mqtthass.Device) ([]*mqtt
 		return nil, nil
 	}
 
-	// Retrieve the D-Bus session bus. Needed by some controls.
-	sessionBus, ok := linux.CtxGetSessionBus(ctx)
-	if !ok {
-		return nil, fmt.Errorf("get session bus: %w", linux.ErrNoSessionBus)
-	}
-
-	// Retrieve the D-Bus system bus. Needed by some controls.
+	// Retrieve the D-Bus system bus. Needed by some controls. The session
+	// bus is only retrieved by the controls that need it (XFCE and Cinnamon).
 	systemBus, ok := linux.CtxGetSystemBus(ctx)
 	if !ok {
 		return nil, fmt.Errorf("get system bus: %w", linux.ErrNoSystemBus)
 	}
 
+	// The session tracker keeps the user's graphical session path up to date
+	// for the lifetime of the agent, so the logind controls can resolve the
+	// current session when they are executed rather than when they are
+	// created. It may be nil (no system bus), though that is handled above.
+	tracker := linux.CtxGetSessionTracker(ctx)
+
 	// Decorate a logger for this controller.
 	logger := slogctx.FromCtx(ctx).WithGroup("screensaver_control")
 
-	commands, err := setupCommands(ctx, sessionBus, systemBus, device)
+	commands, err := setupCommands(ctx, tracker, systemBus, device)
 	if err != nil {
 		return nil, fmt.Errorf("set up screen control commands: %w", err)
 	}
