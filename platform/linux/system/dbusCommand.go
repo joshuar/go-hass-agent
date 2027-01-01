@@ -64,12 +64,20 @@ func NewDBusCommandSubscription(ctx context.Context, device *mqtthass.Device) (*
 		return nil, fmt.Errorf("get system bus: %w", err)
 	}
 
-	sessionBus, ok := linux.CtxGetSessionBus(ctx)
-	if !ok {
-		return nil, fmt.Errorf("get session bus: %w", err)
-	}
+	// The session bus may not be available when the agent starts (e.g. it
+	// starts at boot before login) or the connection may be lost later, so it
+	// is resolved at dispatch time rather than requiring it here.
+	buses := map[string]func() (*dbusx.Bus, error){
+		"system": func() (*dbusx.Bus, error) { return systemBus, nil },
+		"session": func() (*dbusx.Bus, error) {
+			bus, ok := linux.CtxGetSessionBus(ctx)
+			if !ok {
+				return nil, linux.ErrNoSessionBus
+			}
 
-	busMap := map[string]*dbusx.Bus{"session": sessionBus, "system": systemBus}
+			return bus, nil
+		},
+	}
 
 	return &mqttapi.Subscription{
 			Callback: func(packet *paho.Publish) {
@@ -86,20 +94,35 @@ func NewDBusCommandSubscription(ctx context.Context, device *mqtthass.Device) (*
 
 					return
 				}
-				// Check which bus type was requested.
-				bus, busOk := busMap[dbusMsg.Bus]
+				// Check which bus type was requested and resolve it.
+				getBus, busOk := buses[dbusMsg.Bus]
 				if !busOk {
 					logger.Error("Unsupported D-Bus type.")
 
 					return
 				}
-				// Fetch the session path if requested.
-				if dbusMsg.UseSessionPath {
-					dbusMsg.Path, err = busMap["session"].GetSessionPath()
-					if err != nil {
-						logger.Error("Could not determine session path.", slog.Any("error", err))
+				bus, err := getBus()
+				if err != nil {
+					logger.Error("Could not get requested D-Bus connection.", slog.Any("error", err))
 
-						return
+					return
+				}
+				// Fetch the session path if requested. The session tracker
+				// provides the live session path; the system bus is used as a
+				// fallback.
+				if dbusMsg.UseSessionPath {
+					if tracker := linux.CtxGetSessionTracker(ctx); tracker != nil {
+						if sessionPath, ok := tracker.Session(); ok {
+							dbusMsg.Path = sessionPath
+						}
+					}
+					if dbusMsg.Path == "" {
+						dbusMsg.Path, err = systemBus.GetSessionPath()
+						if err != nil {
+							logger.Error("Could not determine session path.", slog.Any("error", err))
+
+							return
+						}
 					}
 				}
 

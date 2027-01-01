@@ -38,6 +38,7 @@ var ErrInitMPRISWorker = errors.New("could not init MPRIS worker")
 type MPRISWorker struct {
 	MPRISStatus *mqtthass.SensorEntity
 	MsgCh       chan mqttapi.Msg
+	tracker     *dbusx.SessionBusTracker
 	mediaState  string
 	prefs       *workers.CommonWorkerPrefs
 }
@@ -48,11 +49,6 @@ func NewMPRISWorker(ctx context.Context, device *mqtthass.Device) (*MPRISWorker,
 	}
 
 	var err error
-
-	bus, ok := linux.CtxGetSessionBus(ctx)
-	if !ok {
-		return worker, errors.Join(ErrInitMPRISWorker, linux.ErrNoSessionBus)
-	}
 
 	defaultPrefs := &workers.CommonWorkerPrefs{}
 	worker.prefs, err = workers.LoadWorkerPreferences(mprisPrefID, defaultPrefs)
@@ -78,40 +74,72 @@ func NewMPRISWorker(ctx context.Context, device *mqtthass.Device) (*MPRISWorker,
 			mqtthass.ValueTemplate("{{ value_json.value }}"),
 		)
 
-	triggerCh, err := dbusx.NewWatch(
-		dbusx.MatchPath(mprisDBusPath),
-		// dbusx.MatchPropChanged(),
-		dbusx.MatchArgNameSpace(mprisDBusNamespace),
-	).Start(ctx, bus)
-	if err != nil {
-		return worker, errors.Join(ErrInitMPRISWorker,
-			fmt.Errorf("could not watch D-Bus for MPRIS signals: %w", err))
+	// The session bus may not be available when the agent starts (e.g. it
+	// starts at boot before login) or the connection may be lost later. Track
+	// the session bus and (re)start the MPRIS signal watch whenever a session
+	// bus connection is available.
+	worker.tracker = linux.CtxGetSessionBusTracker(ctx)
+	if worker.tracker == nil {
+		return worker, errors.Join(ErrInitMPRISWorker, linux.ErrNoSessionBus)
 	}
 
-	// Watch for power profile changes.
-	go func() {
-		slogctx.FromCtx(ctx).Debug("Monitoring for MPRIS signals.")
-		for {
-			select {
-			case <-ctx.Done():
-				slogctx.FromCtx(ctx).Debug("Stopped monitoring for MPRIS signals.")
-				return
-			case event := <-triggerCh:
-				if changed, status, err := dbusx.HasPropertyChanged[string](
-					event.Content,
-					"PlaybackStatus",
-				); err != nil {
-					slogctx.FromCtx(ctx).Warn("Could not parse received D-Bus signal.", slog.Any("error", err))
-				} else if changed {
-					worker.publishPlaybackState(ctx, status)
-				}
-			}
-		}
-	}()
+	go worker.monitor(ctx)
 
 	// TODO: send the state on agent startup.
 
 	return worker, nil
+}
+
+// monitor runs the MPRIS signal watch for as long as a session bus connection
+// is available, restarting it whenever the connection is re-established.
+func (w *MPRISWorker) monitor(ctx context.Context) {
+	slogctx.FromCtx(ctx).Debug("Monitoring for MPRIS signals.")
+	defer slogctx.FromCtx(ctx).Debug("Stopped monitoring for MPRIS signals.")
+
+	w.tracker.Run(ctx, func(ctx context.Context, bus *dbusx.Bus) {
+		w.watchBus(ctx, bus)
+	})
+}
+
+// watchBus watches the given session bus for MPRIS signals. It blocks until
+// the connection is lost or the context is canceled.
+func (w *MPRISWorker) watchBus(ctx context.Context, bus *dbusx.Bus) {
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+
+	triggerCh, err := dbusx.NewWatch(
+		dbusx.MatchPath(mprisDBusPath),
+		// dbusx.MatchPropChanged(),
+		dbusx.MatchArgNameSpace(mprisDBusNamespace),
+	).Start(watchCtx, bus)
+	if err != nil {
+		slogctx.FromCtx(ctx).Warn("Could not watch D-Bus for MPRIS signals.", slog.Any("error", err))
+
+		return
+	}
+
+	for {
+		select {
+		case <-watchCtx.Done():
+			return
+		case <-bus.Closed():
+			slogctx.FromCtx(ctx).Debug("Session bus connection lost; stopped monitoring for MPRIS signals.")
+
+			return
+		case event, ok := <-triggerCh:
+			if !ok {
+				return
+			}
+			if changed, status, err := dbusx.HasPropertyChanged[string](
+				event.Content,
+				"PlaybackStatus",
+			); err != nil {
+				slogctx.FromCtx(ctx).Warn("Could not parse received D-Bus signal.", slog.Any("error", err))
+			} else if changed {
+				w.publishPlaybackState(ctx, status)
+			}
+		}
+	}
 }
 
 func (m *MPRISWorker) mprisStateCallback(_ ...any) (json.RawMessage, error) {
@@ -138,5 +166,9 @@ func (m *MPRISWorker) publishPlaybackState(ctx context.Context, state string) {
 
 		return
 	}
-	m.MsgCh <- *msg
+
+	select {
+	case <-ctx.Done():
+	case m.MsgCh <- *msg:
+	}
 }

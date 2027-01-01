@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eclipse/paho.golang/paho"
@@ -49,18 +50,30 @@ var findDDCUtil = sync.OnceValue(func() error {
 	return nil
 })
 
+// brightnessControls holds the functions used to read and change the screen
+// brightness.
+type brightnessControls struct {
+	getBrightness func(ctx context.Context, bus *dbusx.Bus) (int, error)
+	setBrightness func(ctx context.Context, bus *dbusx.Bus, value int) error
+	// dbus reports whether the controls require a D-Bus session bus
+	// connection.
+	dbus bool
+}
+
 type BacklightWorker struct {
 	*models.WorkerMetadata
 
-	bus   *dbusx.Bus
-	prefs *workers.CommonWorkerPrefs
+	tracker *dbusx.SessionBusTracker
+	prefs   *workers.CommonWorkerPrefs
 
 	Entity *mqtthass.NumberEntity[int]
 	MsgCh  chan mqttapi.Msg
 
-	getBrightnessFunc     func(ctx context.Context, bus *dbusx.Bus) (int, error)
-	setBrightnessFunc     func(ctx context.Context, bus *dbusx.Bus, value int) error
-	monitorBrightnessFunc func(ctx context.Context) error
+	// controls holds the active brightness control functions. It is set once
+	// during setup (or asynchronously when a session bus becomes available),
+	// and read by the state and command callbacks, so it is accessed via an
+	// atomic pointer.
+	controls atomic.Pointer[brightnessControls]
 
 	desktop string
 }
@@ -93,14 +106,34 @@ func NewBacklightControl(ctx context.Context, device *mqtthass.Device) (*Backlig
 		prefs:          prefs,
 	}
 
-	var ok bool
-	worker.bus, ok = linux.CtxGetSessionBus(ctx)
-	if !ok {
-		return nil, fmt.Errorf("get session bus: %w", linux.ErrNoSystemBus)
+	worker.tracker = linux.CtxGetSessionBusTracker(ctx)
+	if worker.tracker == nil {
+		return nil, linux.ErrNoSessionBus
 	}
 
-	if err := worker.setupBrightnessControls(); err != nil {
-		return nil, fmt.Errorf("setup brightness controls: %w", linux.ErrUnsupportedDesktop)
+	switch {
+	case strings.Contains(desktop, "KDE"):
+		// KDE brightness controls are D-Bus based and require a session bus,
+		// which may not be available when the agent starts (e.g. it starts at
+		// boot before login) or may be lost later. Set the controls up once a
+		// session bus connection is available, falling back to ddcutil if KDE
+		// controls are not present, and monitor them for as long as the
+		// connection lasts.
+		go worker.setupDBusControls(ctx)
+	default:
+		// GNOME falls back to ddcutil, which does not need a session bus.
+		if err := findDDCUtil(); err != nil {
+			return nil, fmt.Errorf("new backlight control: %w", linux.ErrUnsupportedDesktop)
+		}
+		worker.controls.Store(&brightnessControls{
+			getBrightness: getBrightnessDDCUtil,
+			setBrightness: setBrightnessDDCUtil,
+		})
+		if err := worker.monitorBrightnessDDCUtil(ctx); err != nil {
+			slogctx.FromCtx(ctx).Warn("Unable to monitor brightness.",
+				slog.Any("error", err),
+			)
+		}
 	}
 
 	// Generate a number entity for the brightness control.
@@ -146,9 +179,6 @@ func NewBacklightControl(ctx context.Context, device *mqtthass.Device) (*Backlig
 	// Publish the current display brightness.
 	go worker.publishState(ctx)
 
-	// Monitor for external changes.
-	go worker.monitor(ctx)
-
 	return worker, nil
 }
 
@@ -165,13 +195,26 @@ func (w *BacklightWorker) publishState(ctx context.Context) {
 		)
 	}
 	if msg != nil {
-		w.MsgCh <- *msg
+		select {
+		case <-ctx.Done():
+		case w.MsgCh <- *msg:
+		}
 	}
 }
 
 // stateCallback is called when an MQTT message is published to get the current brightness.
 func (w *BacklightWorker) stateCallback(ctx context.Context) (json.RawMessage, error) {
-	brightness, err := w.getBrightnessFunc(ctx, w.bus)
+	controls := w.controls.Load()
+	if controls == nil || controls.getBrightness == nil {
+		return nil, errors.New("brightness controls not available")
+	}
+
+	bus, err := w.controlBus(ctx, controls)
+	if err != nil {
+		return nil, fmt.Errorf("get brightness: %w", err)
+	}
+
+	brightness, err := controls.getBrightness(ctx, bus)
 	if err != nil {
 		return nil, fmt.Errorf("get brightness: %w", err)
 	}
@@ -181,27 +224,101 @@ func (w *BacklightWorker) stateCallback(ctx context.Context) (json.RawMessage, e
 
 // controlCallback is called when an MQTT message is published to change the brightness.
 func (w *BacklightWorker) controlCallback(ctx context.Context, value int) error {
-	if err := w.setBrightnessFunc(ctx, w.bus, value); err != nil {
+	controls := w.controls.Load()
+	if controls == nil || controls.setBrightness == nil {
+		return errors.New("brightness controls not available")
+	}
+
+	bus, err := w.controlBus(ctx, controls)
+	if err != nil {
+		return fmt.Errorf("set brightness: %w", err)
+	}
+
+	if err := controls.setBrightness(ctx, bus, value); err != nil {
 		return fmt.Errorf("set brightness: %w", err)
 	}
 
 	return nil
 }
 
-// monitor will set up a way to monitor for external brightness changes.
-func (w *BacklightWorker) monitor(ctx context.Context) {
-	if err := w.monitorBrightnessFunc(ctx); err != nil {
-		slogctx.FromCtx(ctx).Warn("Unable to monitor brightness.",
+// controlBus returns the D-Bus session bus connection needed by the given
+// brightness controls, or nil if they do not need one. The session bus may not
+// be available when the agent starts (e.g. it starts at boot before login) or
+// the connection may be lost later.
+func (w *BacklightWorker) controlBus(ctx context.Context, controls *brightnessControls) (*dbusx.Bus, error) {
+	if !controls.dbus {
+		return nil, nil
+	}
+
+	bus, ok := linux.CtxGetSessionBus(ctx)
+	if !ok {
+		return nil, linux.ErrNoSessionBus
+	}
+
+	return bus, nil
+}
+
+// setupDBusControls sets up the KDE D-Bus brightness controls once a session
+// bus connection is available, and monitors them for as long as the connection
+// lasts. If the connection is lost, the setup is retried when a new connection
+// is established, falling back to ddcutil if KDE controls are not present.
+func (w *BacklightWorker) setupDBusControls(ctx context.Context) {
+	w.tracker.Run(ctx, func(ctx context.Context, bus *dbusx.Bus) {
+		if err := w.setupBrightnessControls(bus); err != nil {
+			slogctx.FromCtx(ctx).Warn("Unable to set up brightness controls.",
+				slog.Any("error", err),
+			)
+
+			return
+		}
+
+		w.watchBus(ctx, bus)
+	})
+}
+
+// watchBus watches the given session bus for KDE brightness changes,
+// publishing the state on each change. It blocks until the connection is lost
+// or the context is canceled.
+func (w *BacklightWorker) watchBus(ctx context.Context, bus *dbusx.Bus) {
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+
+	triggerCh, err := dbusx.NewWatch(
+		dbusx.MatchPath("/org/kde/Solid/PowerManagement/Actions/BrightnessControl"),
+		dbusx.MatchInterface("org.kde.Solid.PowerManagement.Actions.BrightnessControl"),
+		dbusx.MatchMembers("brightnessChanged"),
+	).Start(watchCtx, bus)
+	if err != nil {
+		slogctx.FromCtx(ctx).Warn("Could not watch brightness changes.",
 			slog.Any("error", err),
 		)
+
+		return
+	}
+
+	slogctx.FromCtx(ctx).Debug("Monitoring screen brightness via KDE.")
+
+	for {
+		select {
+		case <-watchCtx.Done():
+			return
+		case <-bus.Closed():
+			slogctx.FromCtx(ctx).Debug("Session bus connection lost; stopped monitoring brightness.")
+
+			return
+		case <-triggerCh:
+			w.publishState(ctx)
+		}
 	}
 }
 
-func (w *BacklightWorker) setupBrightnessControls() error {
-	switch {
-	case strings.Contains(w.desktop, "KDE"):
+// setupBrightnessControls determines which brightness controls to use. If KDE
+// D-Bus brightness controls are available, they are used; otherwise it falls
+// back to ddcutil, which does not need a session bus connection.
+func (w *BacklightWorker) setupBrightnessControls(bus *dbusx.Bus) error {
+	if strings.Contains(w.desktop, "KDE") {
 		introspection, err := dbusx.NewIntrospection(
-			w.bus,
+			bus,
 			"org.kde.Solid.PowerManagement",
 			"/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
 		)
@@ -216,90 +333,26 @@ func (w *BacklightWorker) setupBrightnessControls() error {
 			}
 			return false
 		}) {
-			w.getBrightnessFunc = getBrightnessKDE
-			w.setBrightnessFunc = setBrightnessKDE
-			w.monitorBrightnessFunc = w.monitorBrightnessKDE
+			w.controls.Store(&brightnessControls{
+				getBrightness: getBrightnessKDE,
+				setBrightness: setBrightnessKDE,
+				dbus:          true,
+			})
+
 			return nil
 		}
-		fallthrough
-	case strings.Contains(w.desktop, "GNOME"):
-		// TODO: find whatever documentation Gnome has on available D-Bus brightness controls.
-		fallthrough
-		// hasBrightness, err := dbusx.NewProperty[bool](bus,
-		// 	"/org/gnome/Shell/Brightness",
-		// 	"org.gnome.Shell.Brightness",
-		// 	"org.gnome.Shell.Brightness.HasBrightnessControl",
-		// ).Get()
-		// if err != nil {
-		// 	return false
-		// }
-		// return hasBrightness
-	default:
-		if err := findDDCUtil(); err != nil {
-			return fmt.Errorf("find ddcutil: %w", err)
-		}
-		w.getBrightnessFunc = getBrightnessDDCUtil
-		w.setBrightnessFunc = setBrightnessDDCUtil
-		w.monitorBrightnessFunc = w.monitorBrightnessDDCUtil
-		return nil
 	}
-}
 
-// setBrightnessGnome will use D-Bus to change the brightness on Gnome desktops.
-func setBrightnessGnome(ctx context.Context, bus *dbusx.Bus, value int) error {
-	if err := dbusx.NewMethod(bus,
-		"/org/gnome/Shell/Brightness",
-		"org.gnome.Shell.Brightness",
-		"org.freedesktop.DBus.Properties.Set").
-		Call(ctx, "org.gnome.SettingsDaemon.Power.Screen", "Brightness", value); err != nil {
-		return fmt.Errorf("set brightness from Gnome: %w", err)
+	// TODO: find whatever documentation GNOME has on available D-Bus
+	// brightness controls, and use them when available.
+	if err := findDDCUtil(); err != nil {
+		return fmt.Errorf("find ddcutil: %w", err)
 	}
-	return nil
-}
+	w.controls.Store(&brightnessControls{
+		getBrightness: getBrightnessDDCUtil,
+		setBrightness: setBrightnessDDCUtil,
+	})
 
-// getBrightnessKDE will fetch the current brightness using KDE D-Bus methods.
-func getBrightnessGnome(_ context.Context, bus *dbusx.Bus) (int, error) {
-	brightness, err := dbusx.GetData[int](bus,
-		"/org/gnome/Shell/Brightness",
-		"org.gnome.Shell.Brightness",
-		"org.freedesktop.DBus.Properties.Get",
-		"org.gnome.Shell.Brightness", "Brightness",
-	)
-	if err != nil {
-		return 0, fmt.Errorf("get brightness from Gnome: %w", err)
-	}
-	return brightness, nil
-}
-
-// monitorBrightnessGnome sets up a D-Bus watch for changes to brightness on the Gnome desktop.
-func (w *BacklightWorker) monitorBrightnessGnome(ctx context.Context) error {
-	triggerCh, err := dbusx.NewWatch(
-		dbusx.MatchPath("/org/gnome/Shell/Brightness"),
-		dbusx.MatchPropChanged(),
-	).Start(ctx, w.bus)
-	if err != nil {
-		return fmt.Errorf("watch brightness Gnome: %w", err)
-	}
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case event := <-triggerCh:
-				props, err := dbusx.ParsePropertiesChanged(event.Content)
-				if err != nil {
-					slogctx.FromCtx(ctx).Warn("Do not understand changed property.",
-						slog.Any("error", err),
-					)
-					continue
-				}
-				if _, found := props.Changed["Brightness"]; found {
-					w.publishState(ctx)
-				}
-			}
-		}
-	}()
-	slogctx.FromCtx(ctx).Debug("Monitoring screen brightness via KDE.")
 	return nil
 }
 
@@ -325,30 +378,6 @@ func getBrightnessKDE(_ context.Context, bus *dbusx.Bus) (int, error) {
 		return 0, fmt.Errorf("get brightness from KDE: %w", err)
 	}
 	return brightness / maxBrightnessPc, nil
-}
-
-// monitorBrightnessKDE sets up a D-Bus watch for changes to brightness on the KDE desktop.
-func (w *BacklightWorker) monitorBrightnessKDE(ctx context.Context) error {
-	triggerCh, err := dbusx.NewWatch(
-		dbusx.MatchPath("/org/kde/Solid/PowerManagement/Actions/BrightnessControl"),
-		dbusx.MatchInterface("org.kde.Solid.PowerManagement.Actions.BrightnessControl"),
-		dbusx.MatchMembers("brightnessChanged"),
-	).Start(ctx, w.bus)
-	if err != nil {
-		return fmt.Errorf("watch brightness KDE: %w", err)
-	}
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-triggerCh:
-				w.publishState(ctx)
-			}
-		}
-	}()
-	slogctx.FromCtx(ctx).Debug("Monitoring screen brightness via KDE.")
-	return nil
 }
 
 // setBrightnessDDCUtil will use the ddcutil program to set the brightness.

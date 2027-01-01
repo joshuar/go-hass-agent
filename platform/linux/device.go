@@ -10,10 +10,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/joshuar/go-hass-agent/pkg/linux/dbusx"
@@ -28,9 +30,72 @@ var (
 	ErrUptimeInvalid        = errors.New("invalid uptime")
 )
 
+// portalRetryInterval is how often desktop portal detection is retried while
+// the information needed for it (a D-Bus session bus connection) is not
+// available.
+const portalRetryInterval = 10 * time.Second
+
+// portalHolder holds the detected desktop portal name. It is resolved
+// asynchronously after the context is created, because auto-detection requires
+// a D-Bus session bus connection which may not be available until a user logs
+// in. Consumers read the current value via CtxGetDesktopPortal; an empty value
+// means the portal has not been resolved yet.
+type portalHolder struct {
+	mu     sync.Mutex
+	portal string
+}
+
+func (p *portalHolder) get() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.portal
+}
+
+func (p *portalHolder) set(portal string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.portal = portal
+}
+
+// resolvePortal resolves the desktop portal name and stores it in the holder.
+// Detection based on the config or the XDG_CURRENT_DESKTOP environment
+// variable works without a session bus, but auto-detection requires one. When
+// the session bus is unavailable, detection is retried periodically until the
+// context is canceled (i.e. agent shutdown).
+func resolvePortal(ctx context.Context, tracker *dbusx.SessionBusTracker, holder *portalHolder) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		var bus *dbusx.Bus
+		if tracker != nil {
+			bus = tracker.Bus()
+		}
+
+		if portal, err := findPortal(ctx, bus); err == nil && portal != "" {
+			slog.Debug("Resolved desktop portal.", slog.String("portal", portal))
+			holder.set(portal)
+
+			return
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(portalRetryInterval):
+		}
+	}
+}
+
 // findPortal is a helper function to work out which portal interface should be
-// used for getting information on running apps.
-func findPortal(ctx context.Context) (string, error) {
+// used for getting information on running apps. The bus is used for
+// auto-detection when neither the config nor the XDG_CURRENT_DESKTOP
+// environment variable provides the answer; it may be nil, in which case
+// auto-detection fails with ErrDesktopPortalMissing.
+func findPortal(ctx context.Context, bus *dbusx.Bus) (string, error) {
 	// Use portal specified in config.
 	if cfg.Portal != "" {
 		return cfg.Portal, nil
@@ -43,8 +108,7 @@ func findPortal(ctx context.Context) (string, error) {
 		return "org.freedesktop.impl.portal.desktop.gtk", nil
 	default:
 		// Query D-Bus to find the portal.
-		bus, found := CtxGetSessionBus(ctx)
-		if !found {
+		if bus == nil {
 			return "", ErrDesktopPortalMissing
 		}
 		names, err := dbusx.NewData[[]string](

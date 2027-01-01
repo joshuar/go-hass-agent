@@ -43,8 +43,8 @@ type desktopColorScheme uint32
 type settingsWorker struct {
 	*models.WorkerMetadata
 
-	bus   *dbusx.Bus
-	prefs *WorkerPrefs
+	tracker *dbusx.SessionBusTracker
+	prefs   *WorkerPrefs
 }
 
 func (w *settingsWorker) IsDisabled() bool {
@@ -52,59 +52,99 @@ func (w *settingsWorker) IsDisabled() bool {
 }
 
 func (w *settingsWorker) Start(ctx context.Context) (<-chan models.Entity, error) {
-	triggerCh, err := dbusx.NewWatch(
-		dbusx.MatchPath(desktopPortalPath),
-		dbusx.MatchInterface(settingsPortalInterface),
-		dbusx.MatchMembers(settingsChangedSignal),
-	).Start(ctx, w.bus)
-	if err != nil {
-		return nil, fmt.Errorf("watch desktop settings: %w", err)
+	if w.tracker == nil {
+		return nil, linux.ErrNoSessionBus
 	}
+
 	sensorCh := make(chan models.Entity)
 
 	go func() {
 		defer close(sensorCh)
 
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case event := <-triggerCh:
-				if !strings.Contains(event.Signal, settingsChangedSignal) {
-					continue
-				}
-				switch prop, value := extractProp(event.Content); prop {
-				case colorSchemeProp:
-					scheme, icon := parseColorScheme(value)
-					sensorCh <- newColorSchemeSensor(ctx, scheme, icon)
-				case accentColorProp:
-					sensorCh <- newAccentColorSensor(ctx, parseAccentColor(value))
-				}
-			}
-		}
-	}()
-	// Send an initial update.
-	go func() {
-		for _, s := range w.generateSensors(ctx) {
-			sensorCh <- s
-		}
+		// Watch for desktop settings changes for as long as a session bus
+		// connection is available, restarting whenever the connection is
+		// re-established.
+		w.tracker.Run(ctx, func(ctx context.Context, bus *dbusx.Bus) {
+			w.watchBus(ctx, bus, sensorCh)
+		})
 	}()
 
 	return sensorCh, nil
 }
 
-func (w *settingsWorker) generateSensors(ctx context.Context) []models.Entity {
+// watchBus watches the given session bus for desktop settings changes,
+// sending sensor updates to sensorCh. It blocks until the connection is lost
+// or the context is canceled.
+func (w *settingsWorker) watchBus(ctx context.Context, bus *dbusx.Bus, sensorCh chan<- models.Entity) {
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+
+	triggerCh, err := dbusx.NewWatch(
+		dbusx.MatchPath(desktopPortalPath),
+		dbusx.MatchInterface(settingsPortalInterface),
+		dbusx.MatchMembers(settingsChangedSignal),
+	).Start(watchCtx, bus)
+	if err != nil {
+		slogctx.FromCtx(ctx).Warn("Could not watch desktop settings.", slog.Any("error", err))
+
+		return
+	}
+
+	// Send an initial update.
+	for _, s := range w.generateSensors(watchCtx, bus) {
+		select {
+		case <-watchCtx.Done():
+			return
+		case sensorCh <- s:
+		}
+	}
+
+	for {
+		select {
+		case <-watchCtx.Done():
+			return
+		case <-bus.Closed():
+			slogctx.FromCtx(ctx).Debug("Session bus connection lost; stopped watching desktop settings.")
+
+			return
+		case event, ok := <-triggerCh:
+			if !ok {
+				return
+			}
+			if !strings.Contains(event.Signal, settingsChangedSignal) {
+				continue
+			}
+			switch prop, value := extractProp(event.Content); prop {
+			case colorSchemeProp:
+				scheme, icon := parseColorScheme(value)
+				select {
+				case <-watchCtx.Done():
+					return
+				case sensorCh <- newColorSchemeSensor(ctx, scheme, icon):
+				}
+			case accentColorProp:
+				select {
+				case <-watchCtx.Done():
+					return
+				case sensorCh <- newAccentColorSensor(ctx, parseAccentColor(value)):
+				}
+			}
+		}
+	}
+}
+
+func (w *settingsWorker) generateSensors(ctx context.Context, bus *dbusx.Bus) []models.Entity {
 	sensors := make([]models.Entity, 0, 2) //nolint:mnd // only two sensors for now.
 
 	// Accent Color Sensor.
-	if value, err := w.getProp(accentColorProp); err != nil {
+	if value, err := w.getProp(bus, accentColorProp); err != nil {
 		slogctx.FromCtx(ctx).Warn("Could not retrieve accent color property", slog.Any("error", err))
 	} else {
 		sensors = append(sensors, newAccentColorSensor(ctx, parseAccentColor(value)))
 	}
 
 	// Color Theme Sensor.
-	if value, err := w.getProp(colorSchemeProp); err != nil {
+	if value, err := w.getProp(bus, colorSchemeProp); err != nil {
 		slogctx.FromCtx(ctx).Warn("Could not retrieve color scheme property", slog.Any("error", err))
 	} else {
 		scheme, icon := parseColorScheme(value)
@@ -114,8 +154,8 @@ func (w *settingsWorker) generateSensors(ctx context.Context) []models.Entity {
 	return sensors
 }
 
-func (w *settingsWorker) getProp(prop string) (dbus.Variant, error) {
-	value, err := dbusx.GetData[dbus.Variant](w.bus,
+func (w *settingsWorker) getProp(bus *dbusx.Bus, prop string) (dbus.Variant, error) {
+	value, err := dbusx.GetData[dbus.Variant](bus,
 		desktopPortalPath,
 		desktopPortalInterface,
 		settingsPortalInterface+".Read",
@@ -134,16 +174,12 @@ func NewDesktopWorker(ctx context.Context) (workers.EntityWorker, error) {
 		WorkerMetadata: models.SetWorkerMetadata("desktop_settings", "Desktop settings"),
 	}
 
-	var ok bool
-
-	_, ok = linux.CtxGetDesktopPortal(ctx)
-	if !ok {
-		return worker, fmt.Errorf("get desktop portal: %w", linux.ErrNoDesktopPortal)
-	}
-
-	worker.bus, ok = linux.CtxGetSessionBus(ctx)
-	if !ok {
-		return worker, fmt.Errorf("get session bus: %w", linux.ErrNoSessionBus)
+	// The session bus may not be available when the agent starts (e.g. it
+	// starts at boot before login) or the connection may be lost later, so it
+	// is waited for in Start rather than required here.
+	worker.tracker = linux.CtxGetSessionBusTracker(ctx)
+	if worker.tracker == nil {
+		return worker, linux.ErrNoSessionBus
 	}
 
 	defaultPrefs := &WorkerPrefs{}

@@ -40,7 +40,7 @@ func TestFindPortal(t *testing.T) {
 
 			ctx := NewContext(t.Context())
 
-			got, err := findPortal(ctx)
+			got, err := findPortal(ctx, nil)
 			if got != tt.want {
 				t.Errorf("FindPortal() = %v, want %v", got, tt.want)
 			}

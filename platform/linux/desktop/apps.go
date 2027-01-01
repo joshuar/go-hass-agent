@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	slogctx "github.com/veqryn/slog-context"
@@ -28,6 +29,8 @@ const (
 	activeAppsName = "Active App"
 	activeAppsID   = "active_app"
 
+	portalWaitInterval = 5 * time.Second
+
 	runningAppsIcon  = "mdi:apps"
 	runningAppsUnits = "apps"
 	runningAppsName  = "Running Apps"
@@ -37,8 +40,7 @@ const (
 type appsWorker struct {
 	*models.WorkerMetadata
 
-	bus              *dbusx.Bus
-	portalDest       string
+	tracker          *dbusx.SessionBusTracker
 	runningApp       string
 	totalRunningApps int
 	prefs            *WorkerPrefs
@@ -50,17 +52,12 @@ func NewAppStateWorker(ctx context.Context) (workers.EntityWorker, error) {
 		WorkerMetadata: models.SetWorkerMetadata("running_apps", "Running apps"),
 	}
 
-	var ok bool
-
-	// If we cannot find a portal interface, we cannot monitor the active app.
-	worker.portalDest, ok = linux.CtxGetDesktopPortal(ctx)
-	if !ok {
-		return worker, fmt.Errorf("get desktop portal: %w", linux.ErrNoDesktopPortal)
-	}
-
-	// Connect to the D-Bus session bus. Bail if we can't.
-	worker.bus, ok = linux.CtxGetSessionBus(ctx)
-	if !ok {
+	// The session bus and the desktop portal may not be available when the
+	// agent starts (e.g. it starts at boot before login, and portal
+	// auto-detection requires a session bus), so both are waited for in Start
+	// rather than required here.
+	worker.tracker = linux.CtxGetSessionBusTracker(ctx)
+	if worker.tracker == nil {
 		return worker, linux.ErrNoSessionBus
 	}
 
@@ -75,58 +72,124 @@ func NewAppStateWorker(ctx context.Context) (workers.EntityWorker, error) {
 }
 
 func (w *appsWorker) Start(ctx context.Context) (<-chan models.Entity, error) {
+	if w.tracker == nil {
+		return nil, linux.ErrNoSessionBus
+	}
+
+	sensorCh := make(chan models.Entity)
+
+	go func() {
+		defer close(sensorCh)
+
+		// Watch for app state changes for as long as a session bus connection
+		// is available, restarting whenever the connection is re-established.
+		w.tracker.Run(ctx, func(ctx context.Context, bus *dbusx.Bus) {
+			w.watchBus(ctx, bus, sensorCh)
+		})
+	}()
+
+	return sensorCh, nil
+}
+
+// watchBus watches the given session bus for running applications changes,
+// sending sensor updates to sensorCh. It blocks until the connection is lost
+// or the context is canceled.
+func (w *appsWorker) watchBus(ctx context.Context, bus *dbusx.Bus, sensorCh chan<- models.Entity) {
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+
+	// The portal destination may not be resolved yet, because portal
+	// auto-detection requires a session bus and happens asynchronously. Wait
+	// for it to become available.
+	portal, ok := w.waitPortal(watchCtx, bus)
+	if !ok {
+		return
+	}
+
 	triggerCh, err := dbusx.NewWatch(
 		dbusx.MatchPath(appStateDBusPath),
 		dbusx.MatchInterface(appStateDBusInterface),
 		dbusx.MatchMembers("RunningApplicationsChanged"),
-	).Start(ctx, w.bus)
+	).Start(watchCtx, bus)
 	if err != nil {
-		return nil, fmt.Errorf("watch app states: %w", err)
-	}
-	sensorCh := make(chan models.Entity)
+		slogctx.FromCtx(ctx).Warn("Could not watch app states.", slog.Any("error", err))
 
-	sendSensors := func(ctx context.Context, sensorCh chan models.Entity) {
-		appSensors, err := w.generateSensors(ctx)
-		if err != nil {
-			slogctx.FromCtx(ctx).Debug("Failed to update app sensors.", slog.Any("error", err))
-
-			return
-		}
-
-		for _, s := range appSensors {
-			sensorCh <- s
-		}
+		return
 	}
 
 	// Send an initial update.
-	go func() {
-		sendSensors(ctx, sensorCh)
-	}()
+	w.sendSensors(watchCtx, bus, portal, sensorCh)
 
 	// Listen for and process updates from D-Bus.
-	go func() {
-		defer close(sensorCh)
+	for {
+		select {
+		case <-watchCtx.Done():
+			return
+		case <-bus.Closed():
+			slogctx.FromCtx(ctx).Debug("Session bus connection lost; stopped watching app states.")
 
-		for range triggerCh {
-			sendSensors(ctx, sensorCh)
+			return
+		case _, ok := <-triggerCh:
+			if !ok {
+				return
+			}
+			w.sendSensors(watchCtx, bus, portal, sensorCh)
 		}
-	}()
+	}
+}
 
-	return sensorCh, nil
+// waitPortal waits for the desktop portal to be resolved, returning its name.
+// It returns false if the context is canceled or the bus connection is lost
+// first.
+func (w *appsWorker) waitPortal(ctx context.Context, bus *dbusx.Bus) (string, bool) {
+	ticker := time.NewTicker(portalWaitInterval)
+	defer ticker.Stop()
+
+	for {
+		if portal, ok := linux.CtxGetDesktopPortal(ctx); ok {
+			return portal, true
+		}
+
+		select {
+		case <-ctx.Done():
+			return "", false
+		case <-bus.Closed():
+			return "", false
+		case <-ticker.C:
+		}
+	}
+}
+
+// sendSensors generates the app sensors and sends them to sensorCh.
+func (w *appsWorker) sendSensors(ctx context.Context, bus *dbusx.Bus, portal string, sensorCh chan<- models.Entity) {
+	appSensors, err := w.generateSensors(ctx, bus, portal)
+	if err != nil {
+		slogctx.FromCtx(ctx).Debug("Failed to update app sensors.", slog.Any("error", err))
+
+		return
+	}
+
+	for _, s := range appSensors {
+		select {
+		case <-ctx.Done():
+			return
+		case sensorCh <- s:
+		}
+	}
 }
 
 func (w *appsWorker) IsDisabled() bool {
 	return w.prefs.IsDisabled()
 }
 
-func (w *appsWorker) generateSensors(ctx context.Context) ([]models.Entity, error) {
+func (w *appsWorker) generateSensors(ctx context.Context, bus *dbusx.Bus, portal string) ([]models.Entity, error) {
 	var (
 		sensors     []models.Entity
 		runningApps []string
 	)
 
 	var apps map[string]dbus.Variant
-	apps, err := dbusx.GetData[map[string]dbus.Variant](w.bus, appStateDBusPath, w.portalDest, appStateDBusMethod)
+	apps, err := dbusx.GetData[map[string]dbus.Variant](bus, appStateDBusPath, portal, appStateDBusMethod)
 	if err != nil {
 		return nil, fmt.Errorf("could not retrieve app states from D-Bus: %w", err)
 	}

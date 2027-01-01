@@ -21,14 +21,15 @@ import (
 type contextKey string
 
 const (
-	dbusSessionContextKey    contextKey = "sessionBus"
-	dbusSystemContextKey     contextKey = "systemBus"
-	clktckContextKey         contextKey = "clktck"
-	boottimeContextKey       contextKey = "boottime"
-	sessionPathContextKey    contextKey = "sessionPath"
-	sessionTrackerContextKey contextKey = "sessionTracker"
-	desktopPortalContextKey  contextKey = "desktopPortal"
-	pipewireContextKey       contextKey = "pipewire"
+	dbusSessionContextKey       contextKey = "sessionBus"
+	dbusSystemContextKey        contextKey = "systemBus"
+	clktckContextKey            contextKey = "clktck"
+	boottimeContextKey          contextKey = "boottime"
+	sessionPathContextKey       contextKey = "sessionPath"
+	sessionTrackerContextKey    contextKey = "sessionTracker"
+	sessionBusTrackerContextKey contextKey = "sessionBusTracker"
+	desktopPortalContextKey     contextKey = "desktopPortal"
+	pipewireContextKey          contextKey = "pipewire"
 )
 
 var (
@@ -99,23 +100,23 @@ func NewContext(ctx context.Context) context.Context {
 		}
 	}
 
-	// Add D-Bus session bus connection.
-	if sessionBus, err := dbusx.NewBus(ctx, dbusx.SessionBus); err != nil {
-		slog.Warn("Unable to set up D-Bus session bus connection.",
-			slog.Any("error", err),
-		)
-	} else {
-		ctx = context.WithValue(ctx, dbusSessionContextKey, sessionBus)
-	}
+	// Add the D-Bus session bus tracker. The session bus may not be available
+	// when the agent starts (e.g. it starts at boot before any user logs in and
+	// DBUS_SESSION_BUS_ADDRESS is not set), and the connection may be lost
+	// later if the session bus daemon goes away. The tracker attempts the
+	// initial connection, retries periodically until it succeeds, and watches
+	// the connection for loss, notifying subscribers of changes. Consumers
+	// that need the session bus should use CtxGetSessionBus (which returns the
+	// live value) or subscribe to the tracker directly.
+	sessionBusTracker := dbusx.NewSessionBusTracker(ctx)
+	ctx = context.WithValue(ctx, sessionBusTrackerContextKey, sessionBusTracker)
 
-	// Add portal interface
-	if portal, err := findPortal(ctx); err != nil {
-		slog.Warn("Unable to add desktop portal to context. Some sensors requring it may not be available.",
-			slog.Any("error", err),
-		)
-	} else {
-		ctx = context.WithValue(ctx, desktopPortalContextKey, portal)
-	}
+	// Add the desktop portal holder. Portal detection is resolved
+	// asynchronously, because auto-detection requires a session bus connection
+	// which may not be available until a user logs in.
+	portal := &portalHolder{}
+	ctx = context.WithValue(ctx, desktopPortalContextKey, portal)
+	go resolvePortal(ctx, sessionBusTracker, portal)
 
 	if pipewire, err := pipewire.NewMonitor(ctx); err != nil {
 		slog.Warn("Unable to set up pipewire monitor.",
@@ -146,13 +147,21 @@ func CtxGetBoottime(ctx context.Context) (time.Time, bool) {
 	return boottime, true
 }
 
+// CtxGetDesktopPortal returns the detected desktop portal name and whether it
+// has been resolved. Portal detection happens asynchronously after the context
+// is created, because auto-detection requires a D-Bus session bus connection
+// which may not be available until a user logs in. Consumers that need to
+// react to the portal becoming available should poll or subscribe to the
+// session bus tracker and re-check.
 func CtxGetDesktopPortal(ctx context.Context) (string, bool) {
-	portal, ok := ctx.Value(desktopPortalContextKey).(string)
+	holder, ok := ctx.Value(desktopPortalContextKey).(*portalHolder)
 	if !ok {
-		return portal, false
+		return "", false
 	}
 
-	return portal, true
+	portal := holder.get()
+
+	return portal, portal != ""
 }
 
 func CtxGetSystemBus(ctx context.Context) (*dbusx.Bus, bool) {
@@ -164,13 +173,39 @@ func CtxGetSystemBus(ctx context.Context) (*dbusx.Bus, bool) {
 	return bus, true
 }
 
+// CtxGetSessionBus returns the current D-Bus session bus connection and
+// whether one is available. If a session bus tracker is present, it returns
+// the live value from the tracker; otherwise it falls back to the session bus
+// value resolved at startup. The session bus may not be available initially,
+// or may come and go; consumers that need to react to those changes should
+// subscribe to the session bus tracker instead of relying on this value.
 func CtxGetSessionBus(ctx context.Context) (*dbusx.Bus, bool) {
+	if tracker := CtxGetSessionBusTracker(ctx); tracker != nil {
+		bus := tracker.Bus()
+
+		return bus, bus != nil
+	}
+
 	bus, ok := ctx.Value(dbusSessionContextKey).(*dbusx.Bus)
 	if !ok {
 		return bus, false
 	}
 
-	return bus, true
+	return bus, bus != nil
+}
+
+// CtxGetSessionBusTracker returns the SessionBusTracker from the context,
+// which tracks the D-Bus user session bus connection for the lifetime of the
+// agent. The session bus may not be available initially, or the connection may
+// be lost and re-established; consumers that need to react to those changes
+// should subscribe to the tracker rather than relying on the current value.
+func CtxGetSessionBusTracker(ctx context.Context) *dbusx.SessionBusTracker {
+	tracker, ok := ctx.Value(sessionBusTrackerContextKey).(*dbusx.SessionBusTracker)
+	if !ok {
+		return nil
+	}
+
+	return tracker
 }
 
 // CtxGetSessionPath returns the user's current graphical session path and

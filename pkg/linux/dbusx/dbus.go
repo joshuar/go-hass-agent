@@ -118,6 +118,21 @@ func NewBus(ctx context.Context, busType dbusType) (*Bus, error) {
 	return bus, nil
 }
 
+// Closed returns a channel that is closed when the bus connection is closed,
+// whether by cancellation of the context passed to NewBus, by an explicit
+// call to Close, or because the connection was lost (e.g. the D-Bus daemon
+// went away). Consumers that watch a bus can select on this channel to detect
+// connection loss.
+func (b *Bus) Closed() <-chan struct{} {
+	return b.conn.Context().Done()
+}
+
+// Close closes the underlying D-Bus connection. It is safe to call multiple
+// times.
+func (b *Bus) Close() error {
+	return b.conn.Close()
+}
+
 // GetSessionPath retrieves the user's session path from D-Bus. This is used by
 // various sensors to retrieve other data.
 func (b *Bus) GetSessionPath() (string, error) {

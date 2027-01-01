@@ -32,8 +32,8 @@ var _ workers.EntityWorker = (*OOMEventsWorker)(nil)
 type OOMEventsWorker struct {
 	*models.WorkerMetadata
 
-	bus   *dbusx.Bus
-	prefs *workers.CommonWorkerPrefs
+	tracker *dbusx.SessionBusTracker
+	prefs   *workers.CommonWorkerPrefs
 }
 
 func NewOOMEventsWorker(ctx context.Context) (workers.EntityWorker, error) {
@@ -41,10 +41,12 @@ func NewOOMEventsWorker(ctx context.Context) (workers.EntityWorker, error) {
 		WorkerMetadata: models.SetWorkerMetadata(oomEventsWorkerID, oomEventsWorkerDesc),
 	}
 
-	var ok bool
-
-	worker.bus, ok = linux.CtxGetSessionBus(ctx)
-	if !ok {
+	// The session bus may not be available when the agent starts (e.g. it
+	// starts at boot before login) or the connection may be lost later. Track
+	// the session bus and (re)start the systemd unit watch whenever a session
+	// bus connection is available.
+	worker.tracker = linux.CtxGetSessionBusTracker(ctx)
+	if worker.tracker == nil {
 		return worker, fmt.Errorf("get session bus: %w", linux.ErrNoSessionBus)
 	}
 
@@ -58,81 +60,125 @@ func NewOOMEventsWorker(ctx context.Context) (workers.EntityWorker, error) {
 	return worker, nil
 }
 
-//nolint:gocognit
 func (w *OOMEventsWorker) Start(ctx context.Context) (<-chan models.Entity, error) {
-	triggerCh, err := dbusx.NewWatch(
-		dbusx.MatchPathNamespace(oomDBusPath),
-		dbusx.MatchPropChanged(),
-	).Start(ctx, w.bus)
-	if err != nil {
-		return nil, fmt.Errorf("watch for OOM events: %w", err)
+	if w.tracker == nil {
+		return nil, fmt.Errorf("get session bus: %w", linux.ErrNoSessionBus)
 	}
+
 	eventCh := make(chan models.Entity)
 
 	go func() {
 		defer close(eventCh)
 
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case trigger := <-triggerCh:
-				props, err := dbusx.ParsePropertiesChanged(trigger.Content)
-				if err != nil {
-					slogctx.FromCtx(ctx).Debug("Could not parse changed properties for unit.", slog.Any("error", err))
-					continue
-				}
-				// Ignore events that don't indicate a result change.
-				if _, found := props.Changed["Result"]; !found {
-					continue
-				}
-
-				result, err := dbusx.VariantToValue[string](props.Changed["Result"])
-				if err != nil {
-					slogctx.FromCtx(ctx).Debug("Could not parse result.", slog.Any("error", err))
-					continue
-				}
-
-				if result == "oom-kill" {
-					// Naming is defined in
-					// https://systemd.io/DESKTOP_ENVIRONMENTS/. The strings seem
-					// to be percent-encoded with % replaced by _.
-					processStr, err := url.PathUnescape(strings.ReplaceAll(trigger.Path, "_", "%"))
-					if err != nil {
-						slogctx.FromCtx(ctx).Debug("Could not unescape process path string.", slog.Any("error", err))
-					}
-
-					// Trim the D-Bus unit path prefix.
-					processStr = strings.TrimPrefix(processStr, unitPathPrefix+"/")
-					// Trim any "app-" prefix.
-					processStr = strings.TrimPrefix(processStr, "app-")
-					// Trim the ".service" suffix.
-					processStr = strings.TrimSuffix(processStr, ".service")
-					// Ignore the <RANDOM> string that might be appended.
-					processStr, _, _ = strings.Cut(processStr, "@")
-					// Get the PID.
-					pid, _ := dbusx.VariantToValue[int](props.Changed["MainPID"])
-					if pid == 0 {
-						continue
-					}
-					// Send an event.
-					if entity, err := models.NewEvent(
-						oomEventName,
-						map[string]any{
-							"Process": processStr,
-							"PID":     pid,
-						},
-					); err != nil {
-						slogctx.FromCtx(ctx).Warn("Could not create OOM event.", slog.Any("error", err))
-					} else {
-						eventCh <- entity
-					}
-				}
-			}
-		}
+		w.tracker.Run(ctx, func(ctx context.Context, bus *dbusx.Bus) {
+			w.watchBus(ctx, bus, eventCh)
+		})
 	}()
 
 	return eventCh, nil
+}
+
+// watchBus watches the given session bus for systemd unit property changes
+// that indicate OOM kills, sending an event for each one to eventCh. It blocks
+// until the connection is lost or the context is canceled.
+func (w *OOMEventsWorker) watchBus(ctx context.Context, bus *dbusx.Bus, eventCh chan<- models.Entity) {
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+
+	triggerCh, err := dbusx.NewWatch(
+		dbusx.MatchPathNamespace(oomDBusPath),
+		dbusx.MatchPropChanged(),
+	).Start(watchCtx, bus)
+	if err != nil {
+		slogctx.FromCtx(ctx).Warn("Could not watch for OOM events.", slog.Any("error", err))
+
+		return
+	}
+
+	for {
+		select {
+		case <-watchCtx.Done():
+			return
+		case <-bus.Closed():
+			slogctx.FromCtx(ctx).Debug("Session bus connection lost; stopped watching for OOM events.")
+
+			return
+		case trigger, ok := <-triggerCh:
+			if !ok {
+				return
+			}
+			if entity, ok := w.parseOOMEvent(trigger); ok {
+				select {
+				case <-ctx.Done():
+					return
+				case eventCh <- entity:
+				}
+			}
+		}
+	}
+}
+
+// parseOOMEvent parses a systemd unit property change signal, returning an OOM
+// event entity if the signal indicates an OOM kill.
+func (w *OOMEventsWorker) parseOOMEvent(trigger dbusx.Trigger) (models.Entity, bool) {
+	props, err := dbusx.ParsePropertiesChanged(trigger.Content)
+	if err != nil {
+		slog.Debug("Could not parse changed properties for unit.", slog.Any("error", err))
+
+		return models.Entity{}, false
+	}
+	// Ignore events that don't indicate a result change.
+	if _, found := props.Changed["Result"]; !found {
+		return models.Entity{}, false
+	}
+
+	result, err := dbusx.VariantToValue[string](props.Changed["Result"])
+	if err != nil {
+		slog.Debug("Could not parse result.", slog.Any("error", err))
+
+		return models.Entity{}, false
+	}
+
+	if result != "oom-kill" {
+		return models.Entity{}, false
+	}
+
+	// Naming is defined in
+	// https://systemd.io/DESKTOP_ENVIRONMENTS/. The strings seem
+	// to be percent-encoded with % replaced by _.
+	processStr, err := url.PathUnescape(strings.ReplaceAll(trigger.Path, "_", "%"))
+	if err != nil {
+		slog.Debug("Could not unescape process path string.", slog.Any("error", err))
+	}
+
+	// Trim the D-Bus unit path prefix.
+	processStr = strings.TrimPrefix(processStr, unitPathPrefix+"/")
+	// Trim any "app-" prefix.
+	processStr = strings.TrimPrefix(processStr, "app-")
+	// Trim the ".service" suffix.
+	processStr = strings.TrimSuffix(processStr, ".service")
+	// Ignore the <RANDOM> string that might be appended.
+	processStr, _, _ = strings.Cut(processStr, "@")
+	// Get the PID.
+	pid, _ := dbusx.VariantToValue[int](props.Changed["MainPID"])
+	if pid == 0 {
+		return models.Entity{}, false
+	}
+
+	entity, err := models.NewEvent(
+		oomEventName,
+		map[string]any{
+			"Process": processStr,
+			"PID":     pid,
+		},
+	)
+	if err != nil {
+		slog.Warn("Could not create OOM event.", slog.Any("error", err))
+
+		return models.Entity{}, false
+	}
+
+	return entity, true
 }
 
 func (w *OOMEventsWorker) IsDisabled() bool {
