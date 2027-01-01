@@ -21,13 +21,14 @@ import (
 type contextKey string
 
 const (
-	dbusSessionContextKey   contextKey = "sessionBus"
-	dbusSystemContextKey    contextKey = "systemBus"
-	clktckContextKey        contextKey = "clktck"
-	boottimeContextKey      contextKey = "boottime"
-	sessionPathContextKey   contextKey = "sessionPath"
-	desktopPortalContextKey contextKey = "desktopPortal"
-	pipewireContextKey      contextKey = "pipewire"
+	dbusSessionContextKey    contextKey = "sessionBus"
+	dbusSystemContextKey     contextKey = "systemBus"
+	clktckContextKey         contextKey = "clktck"
+	boottimeContextKey       contextKey = "boottime"
+	sessionPathContextKey    contextKey = "sessionPath"
+	sessionTrackerContextKey contextKey = "sessionTracker"
+	desktopPortalContextKey  contextKey = "desktopPortal"
+	pipewireContextKey       contextKey = "pipewire"
 )
 
 var (
@@ -79,14 +80,22 @@ func NewContext(ctx context.Context) context.Context {
 		slog.Warn("Unable to set up D-Bus system bus connection.", slog.Any("error", err))
 	} else {
 		ctx = context.WithValue(ctx, dbusSystemContextKey, systemBus)
-		// Add session path value.
-		if sessionPath, err := systemBus.GetSessionPath(); err != nil {
-			slog.Warn(
-				"Unable to determine user session path from D-Bus. Some sensors requring it may not be available.",
-				slog.Any("error", err),
-			)
-		} else {
+		// Add a session tracker that keeps the user's graphical session path
+		// up to date for the lifetime of the agent. The session may not exist
+		// when the agent starts (e.g. it starts at boot before login) or may
+		// come and go afterwards; the tracker watches systemd-logind and
+		// notifies subscribers of changes.
+		tracker := dbusx.NewSessionTracker(ctx, systemBus)
+		ctx = context.WithValue(ctx, sessionTrackerContextKey, tracker)
+		// Add the initial session path value. This is a snapshot of the state
+		// at startup; consumers that need to react to session changes should
+		// use the session tracker instead.
+		if sessionPath, ok := tracker.Session(); ok {
 			ctx = context.WithValue(ctx, sessionPathContextKey, sessionPath)
+		} else {
+			slog.Warn(
+				"Unable to determine user session path from D-Bus. Some sensors requring it may not be available until a session appears.",
+			)
 		}
 	}
 
@@ -164,13 +173,35 @@ func CtxGetSessionBus(ctx context.Context) (*dbusx.Bus, bool) {
 	return bus, true
 }
 
+// CtxGetSessionPath returns the user's current graphical session path and
+// whether one exists. If a session tracker is present, it returns the live
+// value from the tracker; otherwise it falls back to the session path value
+// resolved at startup.
 func CtxGetSessionPath(ctx context.Context) (string, bool) {
+	if tracker := CtxGetSessionTracker(ctx); tracker != nil {
+		return tracker.Session()
+	}
+
 	path, ok := ctx.Value(sessionPathContextKey).(string)
 	if !ok {
 		return path, false
 	}
 
 	return path, true
+}
+
+// CtxGetSessionTracker returns the SessionTracker from the context, which
+// tracks the user's graphical session for the lifetime of the agent. The
+// session may not be available initially, or may come and go; consumers that
+// need to react to those changes should subscribe to the tracker rather than
+// relying on the static session path value.
+func CtxGetSessionTracker(ctx context.Context) *dbusx.SessionTracker {
+	tracker, ok := ctx.Value(sessionTrackerContextKey).(*dbusx.SessionTracker)
+	if !ok {
+		return nil
+	}
+
+	return tracker
 }
 
 func CtxGetPipewireMonitor(ctx context.Context) (*pipewire.Monitor, bool) {
