@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	slogctx "github.com/veqryn/slog-context"
 
 	"github.com/joshuar/go-hass-agent/agent/workers"
@@ -28,6 +30,17 @@ var registered chan struct{}
 const (
 	// ConfigPrefix is the prefix/heading under which agent preferences are found in the preferences file.
 	ConfigPrefix = "agent"
+
+	// minConnectionLifetime is how long a websocket connection must last to
+	// count as healthy. Connections that close sooner — for example because
+	// Home Assistant rejected the access token (issue #1036) — trigger a
+	// growing delay before the next reconnect.
+	minConnectionLifetime = 30 * time.Second
+
+	// maxReconnectDelay caps the exponential backoff between reconnects, so
+	// a persistently failing connection retries periodically but doesn't
+	// spin.
+	maxReconnectDelay = 5 * time.Minute
 )
 
 // Agent represents the data and methods required for running the agent.
@@ -184,37 +197,82 @@ func (a *Agent) Run(ctx context.Context) error {
 						slog.Any("error", err))
 					return
 				}
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					default:
-						// Connect the websocket.
-						notifyCh, err := websocket.Connect(ctx)
-						if err != nil {
-							slogctx.FromCtx(ctx).Warn("Failed to connect to websocket.",
-								slog.Any("error", err))
 
-							return
-						}
-						// Start listening on the websocket
-						go func() {
-							websocket.Listen()
-						}()
-						// Display any notifications received.
-						for notification := range notifyCh {
-							if err := displayNotification(&notification); err != nil {
-								slogctx.FromCtx(ctx).Warn("Unable to send notification.",
-									slog.Any("error", err))
-							}
-						}
-					}
-				}
+				a.runNotificationWorker(ctx, websocket)
 			})
 			wg.Wait()
 		case <-ctx.Done():
 			slogctx.FromCtx(ctx).Debug("Stopping agent.")
 			return nil
+		}
+	}
+}
+
+// websocketConnector is the part of *api.Websocket that
+// runNotificationWorker uses.
+type websocketConnector interface {
+	Connect(ctx context.Context) (chan api.WebsocketNotification, error)
+	Listen()
+}
+
+// runNotificationWorker maintains the websocket connection to Home Assistant
+// and displays notifications as they arrive. Reconnects back off
+// exponentially when the connection dies soon after it opens, so that a
+// persistently failing connection — for example a rejected access token
+// (issue #1036) — doesn't reconnect thousands of times per second.
+func (a *Agent) runNotificationWorker(ctx context.Context, ws websocketConnector) {
+	reconnects := backoff.NewExponentialBackOff()
+	// Never give up retrying; the token may become valid again (e.g. after
+	// re-registration), and MaxInterval caps how long we wait.
+	reconnects.MaxElapsedTime = 0
+	reconnects.MaxInterval = maxReconnectDelay
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		connected := time.Now()
+
+		// Connect the websocket.
+		notifyCh, err := ws.Connect(ctx)
+		if err != nil {
+			slogctx.FromCtx(ctx).Warn("Failed to connect to websocket.",
+				slog.Any("error", err))
+
+			return
+		}
+		// Start listening on the websocket.
+		go ws.Listen()
+		// Display any notifications received.
+		for notification := range notifyCh {
+			if err := displayNotification(&notification); err != nil {
+				slogctx.FromCtx(ctx).Warn("Unable to send notification.",
+					slog.Any("error", err))
+			}
+		}
+
+		// The connection has ended. If it didn't last long enough to count
+		// as healthy, wait before reconnecting; otherwise start the backoff
+		// over.
+		if time.Since(connected) < minConnectionLifetime {
+			delay := reconnects.NextBackOff()
+			slogctx.FromCtx(ctx).Debug("Websocket connection closed shortly after connecting; waiting before reconnecting.",
+				slog.Duration("delay", delay))
+
+			timer := time.NewTimer(delay)
+
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+
+				return
+			case <-timer.C:
+			}
+		} else {
+			reconnects.Reset()
 		}
 	}
 }

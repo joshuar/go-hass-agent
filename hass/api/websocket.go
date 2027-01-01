@@ -60,6 +60,9 @@ type Websocket struct {
 	webhookID string
 	url       string
 	nextID    uint64
+	// connClose is closed when the current connection ends, so that
+	// per-connection goroutines don't outlive it (issue #1036).
+	connClose chan struct{}
 }
 
 // NewWebsocket creates a new websocket object using the given websocket url,
@@ -123,9 +126,7 @@ func (c *Websocket) OnClose(_ *gws.Conn, err error) {
 
 func (c *Websocket) OnPong(_ *gws.Conn, _ []byte) {}
 
-func (c *Websocket) OnOpen(socket *gws.Conn) {
-	go c.keepAlive(socket)
-}
+func (c *Websocket) OnOpen(_ *gws.Conn) {}
 
 func (c *Websocket) OnPing(_ *gws.Conn, _ []byte) {}
 
@@ -176,6 +177,19 @@ func (c *Websocket) OnMessage(socket *gws.Conn, message *gws.Message) {
 		c.logger.Debug("Registering app for push notifications.")
 
 		reply = c.newRegistrationMsg()
+	case "auth_invalid":
+		// Home Assistant has rejected the access token. Reconnecting
+		// won't help until the token is regenerated, so log one clear
+		// error instead of leaving this to the unhandled default case
+		// (issue #1036). Close the connection: Home Assistant will close
+		// it anyway, and closing here means the agent's reconnect loop
+		// sees the fast disconnect and backs off even if it doesn't.
+		c.logger.Error("Home Assistant rejected the access token.")
+
+		if err := socket.WriteClose(closeNormal, []byte("auth invalid")); err != nil {
+			c.logger.Debug("Unable to close websocket after rejected access token.",
+				slog.Any("error", err))
+		}
 	case "pong":
 		b, err := json.Marshal(response)
 		if err != nil {
@@ -203,20 +217,26 @@ func (c *Websocket) register(socket *gws.Conn) {
 	}
 }
 
-func (c *Websocket) keepAlive(conn *gws.Conn) {
+func (c *Websocket) keepAlive(conn *gws.Conn, connClose <-chan struct{}) {
 	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
 
-	for range ticker.C {
-		if err := conn.SetDeadline(time.Now().Add(connDeadline)); err != nil {
-			c.logger.Error("Could not set deadline on websocket.", slog.Any("error", err))
-
+	for {
+		select {
+		case <-connClose:
 			return
-		}
+		case <-ticker.C:
+			if err := conn.SetDeadline(time.Now().Add(connDeadline)); err != nil {
+				c.logger.Error("Could not set deadline on websocket.", slog.Any("error", err))
 
-		msg := c.newPingMsg()
+				return
+			}
 
-		if err := msg.send(conn); err != nil {
-			c.logger.Error("Could not send ping message.", slog.Any("error", err))
+			msg := c.newPingMsg()
+
+			if err := msg.send(conn); err != nil {
+				c.logger.Error("Could not send ping message.", slog.Any("error", err))
+			}
 		}
 	}
 }
@@ -247,16 +267,30 @@ func (c *Websocket) Connect(ctx context.Context) (chan WebsocketNotification, er
 		return nil, fmt.Errorf("connection failed: %w", err)
 	}
 
+	connClose := make(chan struct{})
+
 	c.socket = socket
 	c.NotifyCh = make(chan WebsocketNotification)
+	c.connClose = connClose
 
+	// Close the socket if the agent shuts down. The goroutine must also
+	// end when the connection itself closes, otherwise one goroutine
+	// leaks per reconnect (issue #1036). The goroutines below use the
+	// local connClose, never the field, so they can't race with the next
+	// Connect reassigning it.
 	go func() {
-		<-ctx.Done()
-		err := c.socket.WriteClose(closeNormal, []byte(`normal close`))
-		if err != nil {
-			c.logger.Warn("Could not close socket cleanly.", slog.Any("error", err))
+		select {
+		case <-ctx.Done():
+			err := socket.WriteClose(closeNormal, []byte(`normal close`))
+			if err != nil {
+				c.logger.Warn("Could not close socket cleanly.", slog.Any("error", err))
+			}
+		case <-connClose:
+			// The connection has already ended; nothing to close.
 		}
 	}()
+
+	go c.keepAlive(socket, connClose)
 
 	return c.NotifyCh, nil
 }
@@ -265,9 +299,17 @@ func (c *Websocket) Connect(ctx context.Context) (chan WebsocketNotification, er
 // through the created channel, for the agent to consume. If the socket is
 // closed, the channel is also closed.
 func (c *Websocket) Listen() {
-	defer close(c.NotifyCh)
 	c.logger.Debug("Listening on websocket.")
 	c.socket.ReadLoop()
+	// The connection has ended. Let the per-connection goroutines from
+	// Connect finish, so reconnects don't leak goroutines (issue #1036),
+	// then tell the agent by closing NotifyCh. connClose is closed first
+	// so a subsequent Connect never races with this read. connClose is
+	// nil only when Listen is used without Connect.
+	if c.connClose != nil {
+		close(c.connClose)
+	}
+	close(c.NotifyCh)
 }
 
 func (m *webSocketRequest) send(conn *gws.Conn) error {
